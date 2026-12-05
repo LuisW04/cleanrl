@@ -1,0 +1,11 @@
+{
+  "features": [
+    {
+      "name": "diver_collected",
+      "event": {
+        "type": "appears",
+        "category": "CollectedDiver"
+      }
+    }
+  ]
+}

@@ -1,0 +1,263 @@
+{
+  "num_slots": 45,
+  "slots": [
+    {
+      "category": "Player",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Shark",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Submarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Diver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Diver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Diver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "Diver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "EnemyMissile",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "EnemyMissile",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "EnemyMissile",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "EnemyMissile",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "SurfaceSubmarine",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "PlayerMissile",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "OxygenBar",
+      "is_hud": false,
+      "is_value": true
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "CollectedDiver",
+      "is_hud": false,
+      "is_value": false
+    },
+    {
+      "category": "PlayerScore",
+      "is_hud": true,
+      "is_value": true
+    },
+    {
+      "category": "Lives",
+      "is_hud": true,
+      "is_value": true
+    },
+    {
+      "category": "OxygenBarDepleted",
+      "is_hud": true,
+      "is_value": true
+    }
+  ],
+  "features": [
+    "x",
+    "y",
+    "w",
+    "h",
+    "value"
+  ],
+  "action_meanings": [
+    "NOOP",
+    "FIRE",
+    "UP",
+    "RIGHT",
+    "LEFT",
+    "DOWN",
+    "UPRIGHT",
+    "UPLEFT",
+    "DOWNRIGHT",
+    "DOWNLEFT",
+    "UPFIRE",
+    "RIGHTFIRE",
+    "LEFTFIRE",
+    "DOWNFIRE",
+    "UPRIGHTFIRE",
+    "UPLEFTFIRE",
+    "DOWNRIGHTFIRE",
+    "DOWNLEFTFIRE"
+  ],
+  "env": {
+    "id": "Seaquest",
+    "mode": "ram",
+    "hud": true,
+    "obs_mode": "ori"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "model": "qwen2.5:32b",
+  "temperature": 0.5,
+  "seed": 0,
+  "justification": "The selected features are based on the critical elements of gameplay in Seaquest, such as oxygen management, enemy encounters, and scoring opportunities. These features provide the agent with key information to make strategic decisions, such as when to surface for oxygen, when to avoid or attack enemies, and when to collect divers.",
+  "features": [
+    {
+      "name": "oxygen_depleted",
+      "description": "Indicates when the oxygen bar is about to run out, requiring the player to surface.",
+      "event": {
+        "type": "value_below",
+        "category": "OxygenBarDepleted",
+        "threshold": 5.0
+      }
+    },
+    {
+      "name": "near_shark",
+      "description": "Detects when a shark is within a close proximity to the player, indicating a potential threat.",
+      "event": {
+        "type": "within_radius",
+        "category_a": "Player",
+        "category_b": "Shark",
+        "radius": 32
+      }
+    },
+    {
+      "name": "near_diver",
+      "description": "Detects when a diver is within a close proximity to the player, indicating a scoring opportunity.",
+      "event": {
+        "type": "within_radius",
+        "category_a": "Player",
+        "category_b": "Diver",
+        "radius": 32
+      }
+    },
+    {
+      "name": "near_submarine",
+      "description": "Detects when an enemy submarine is within a close proximity to the player, indicating a potential threat.",
+      "event": {
+        "type": "within_radius",
+        "category_a": "Player",
+        "category_b": "Submarine",
+        "radius": 32
+      }
+    },
+    {
+      "name": "player_score_increase",
+      "description": "Indicates a potential increase in the player's score, likely due to collecting divers or destroying enemies.",
+      "event": {
+        "type": "value_change",
+        "category": "PlayerScore",
+        "direction": "increases"
+      }
+    }
+  ]
+}

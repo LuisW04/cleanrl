@@ -21,46 +21,26 @@ from cleanrl_utils.atari_wrappers import (  # isort:skip
     NoopResetEnv,
 )
 
-from cleanrl_utils.dataset_collector import DatasetCollector
-from cleanrl_utils.support_models import PredictionTransformer
-from cleanrl_utils.context_buffer import ContextBuffer
+from typing import Optional
+from cleanrl_utils.support.dataset_collector import DatasetCollector, build_slots
+from cleanrl_utils.support.support_models import PredictionTransformer
+from cleanrl_utils.support.context_buffer import ContextBuffer
+from cleanrl_utils.support.support_system import SupportSystem
+from datetime import datetime
 import json
 import dataclasses
 import sys
 from ocatari.core import OCAtari
 
 
-# Labels :
-# 0. num_frames until truncation
-# 1. num_frames until hp decrease (truncation/termination)
-# 2. num_frames until caught by ghost 0 
-# 3. num_frames until caught by ghost 1 
-# 4. num_frames until caught by ghost 2 
-# 5. num_frames until caught by ghost 3
-# 6. num_frames until powerpill 0 collected
-# 7. num_frames until powerpill 1 collected
-# 8. num_frames until powerpill 2 collected
-# 9. num_frames until powerpill 3 collected
-# 10. num_frames until fruit collected
-# 11. num_frames until pill count increase
-# 12. num_frames until next lvl (=pill count reset)
-# 13. dist player to ghost 0
-# 14. dist player to ghost 1
-# 15. dist player to ghost 2
-# 16. dist player to ghost 3
-# 17. dist player to fruit
-# 18. dist player to powerpill 0
-# 19. dist player to powerpill 1
-# 20. dist player to powerpill 2
-# 21. dist player to powerpill 3
-
-use_support_model = True
 critic_only_support_model = False
 collect_data = False
 support_model_name =  "sq_llm" #"sq_seqlen32"
-#feature mask can be used to not overwhelm the model with useless info
+#feature mask can be used to not overwhelm the model with useless info, only used by pretrained support model
 feature_mask = np.array(range(5)) #np.array([6, 7, 8, 9]) #np.array(range(6)) #np.array(range(22))
-save_model_interval = 200000
+#metadata_path = "support_metadata/seaquest_metadata.json" 
+feature_spec_path = None #"support_metadata/divers_collected_feature.json" #"support_metadata/llm_features_1.json"
+save_model_interval = 100_000
 last_save_global_step = 0
 
 @dataclass
@@ -85,7 +65,7 @@ class Args:
     # Algorithm specific arguments
     env_id: str = "BreakoutNoFrameskip-v4"
     """the id of the environment"""
-    total_timesteps: int = 10000000
+    total_timesteps: int = 10_000_000
     """total timesteps of the experiments"""
     learning_rate: float = 2.5e-4
     """the learning rate of the optimizer"""
@@ -126,6 +106,13 @@ class Args:
     num_iterations: int = 0
     """the number of iterations (computed in runtime)"""
 
+    #support model/system
+    support_horizon: int = 10
+    support_top_k: Optional[int] = None
+    use_support_model: bool = False
+    use_support_system: bool = False
+    novelty_exponent : float = 0.0  
+
 
 def make_env(env_id, idx, capture_video, run_name):
     def thunk():
@@ -162,7 +149,7 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
 
 
 class Agent(nn.Module):
-    def __init__(self, envs, use_support_model = False, feature_mask = None):
+    def __init__(self, envs, use_support_model = False, num_features = 0):
         super().__init__()
         self.use_support_model = use_support_model
         self.network = nn.Sequential(
@@ -177,7 +164,7 @@ class Agent(nn.Module):
             nn.ReLU(),
         )
         self.prediction_network = nn.Sequential(
-            layer_init(nn.Linear(512 + len(feature_mask), 512)),
+            layer_init(nn.Linear(512 + num_features, 512)),
             nn.ReLU()
         )
         self.actor = layer_init(nn.Linear(512, envs.single_action_space.n), std=0.01)
@@ -206,6 +193,10 @@ if __name__ == "__main__":
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
+    if args.use_support_model and args.use_support_system:
+        raise ValueError("cannot use external support model and support system simultaneously.")
+    if not args.use_support_system and args.support_top_k:
+        raise ValueError("Support System args provided but Support System was not enabled.")
     if args.track:
         import wandb
 
@@ -237,23 +228,36 @@ if __name__ == "__main__":
         [make_env(args.env_id, i, args.capture_video, run_name) for i in range(args.num_envs)],
     )
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
-
-    agent = Agent(envs, use_support_model, feature_mask).to(device)
-    optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
-
-    if use_support_model:
+    
+    if args.use_support_model:
         config = json.load(open(f"support_models/{support_model_name}_model_config.json"))
         support_model = PredictionTransformer(n_labels=config["n_labels"], n_actions=config["n_actions"], max_len=config["seq_len"], d_model=config["d_model"]).to(device)
         support_model.load_state_dict(torch.load(f"support_models/{support_model_name}.pt"))
         support_model.eval()
         context_buffer = ContextBuffer(model=support_model, num_envs=args.num_envs, T=config["seq_len"], device=device, feature_mask=feature_mask) 
+        n_features = len(feature_mask)
+    elif args.use_support_system:
+        envs.reset(seed=args.seed)
+        slots=build_slots(envs.envs[0].unwrapped)
+        metadata = {"num_slots": len(slots), "slots": slots} #json.load(open(metadata_path))
+        feature_specs = None if feature_spec_path is None else json.load(open(feature_spec_path))["features"] 
+        system = SupportSystem(lambda n_labels, T: PredictionTransformer(n_labels=n_labels, n_actions=envs.single_action_space.n, max_len=T), 
+                               metadata, args.num_envs, device, feature_specs=feature_specs, novelty_exp=args.novelty_exponent)
+        n_features = system.n_features
+    else:
+        n_features = 0
+    
+    agent = Agent(envs, args.use_support_model, n_features).to(device)
+    if args.use_support_system:
+        system.set_encoder(agent.network)
+    optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     #saving args
     with open(f"runs/{run_name}/args.txt", "w") as f:
+        f.write(f"datetime: {datetime.now()}" +"\n")
         f.write("command: "+ " ".join(sys.argv) + "\n\n")
         for k, v in dataclasses.asdict(args).items():
             f.write(f"{k}: {v}\n")
-        f.write(f"\nuse support model: {use_support_model}\n")
         f.write(f"critic only support model: {critic_only_support_model}\n")
         f.write(f"collect data: {collect_data}\n")
         f.write(f"support model name: {support_model_name}\n")
@@ -266,8 +270,8 @@ if __name__ == "__main__":
     rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
     values = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    if use_support_model:
-        predictions = torch.zeros((args.num_steps, args.num_envs, len(feature_mask))).to(device)
+    if args.use_support_model or args.use_support_system:
+        predictions = torch.zeros((args.num_steps, args.num_envs, n_features)).to(device)
     if collect_data:
         envs.reset(seed=args.seed)
         ocatari_instance = envs.envs[0].unwrapped
@@ -288,11 +292,13 @@ if __name__ == "__main__":
     next_obs, _ = envs.reset(seed=args.seed)
     next_obs = torch.Tensor(next_obs).to(device)
     next_done = torch.zeros(args.num_envs).to(device)
-    if use_support_model:
+    if args.use_support_model:
         next_prediction = context_buffer.step(next_obs)
+    elif args.use_support_system:
+        next_prediction = system.reset(next_obs, envs)
     else:
         next_prediction = None
-    if use_support_model:
+    if args.use_support_model:
         last_action = torch.zeros((args.num_envs,) + envs.single_action_space.shape).to(device)
 
     for iteration in range(1, args.num_iterations + 1):
@@ -306,11 +312,8 @@ if __name__ == "__main__":
             global_step += args.num_envs
             obs[step] = next_obs
             dones[step] = next_done
-            if use_support_model:
-                #prediction = context_buffer.step(next_obs)[:, feature_mask]    #support_model(next_obs, last_action)[:, feature_mask]
-                predictions[step] = next_prediction #prediction
-            #else:
-            #    prediction = None
+            if args.use_support_model or args.use_support_system:
+                predictions[step] = next_prediction
 
             # ALGO LOGIC: action logic
             with torch.no_grad():
@@ -318,28 +321,19 @@ if __name__ == "__main__":
                 values[step] = value.flatten()
             actions[step] = action
             logprobs[step] = logprob
-            if use_support_model:
+            if args.use_support_model:
                 last_action = action
 
             # TRY NOT TO MODIFY: execute the game and log data.
             next_obs, reward, terminations, truncations, infos = envs.step(action.cpu().numpy())
             next_done = np.logical_or(terminations, truncations)
-            if use_support_model:
+            if args.use_support_model:
                 context_buffer.update(action, torch.as_tensor(next_done).to(device))
                 next_prediction = context_buffer.step(torch.as_tensor(next_obs).to(device))
+            elif args.use_support_system:
+                next_prediction = system.step(next_obs, envs, action, reward, terminations, truncations)
 
-            #objects = [e.unwrapped.objects for e in envs.envs]
-            #new_name = False
-            #for env_objects in objects:
-            #    for i, objct in enumerate(env_objects):
-            #        if obj_names[i] == '' and objct.category != 'NoObject':
-            #            obj_names[i] = objct.category
-            #            new_name = True
-            #if new_name:
-            #    print("obj names: ", obj_names)
-                        
-
-            if collect_data:
+            if collect_data:    
                 objects = [e.unwrapped.objects for e in envs.envs]
                 
                 if dataset_collector.full:
@@ -387,8 +381,8 @@ if __name__ == "__main__":
         b_advantages = advantages.reshape(-1)
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
-        if use_support_model:
-            b_predictions = predictions.reshape((-1,) + (len(feature_mask),)) if len(feature_mask) != 0 else predictions
+        if args.use_support_model or args.use_support_system:
+            b_predictions = predictions.reshape((-1,) + (n_features,)) if n_features != 0 else predictions
 
         # Optimizing the policy and value network
         b_inds = np.arange(args.batch_size)
@@ -399,7 +393,7 @@ if __name__ == "__main__":
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
 
-                if use_support_model: 
+                if args.use_support_model or args.use_support_system: 
                     _, newlogprob, entropy, newvalue = agent.get_action_and_value(b_obs[mb_inds], b_predictions[mb_inds], b_actions.long()[mb_inds])  
                 else:
                     _, newlogprob, entropy, newvalue = agent.get_action_and_value(b_obs[mb_inds], None, b_actions.long()[mb_inds])  
@@ -447,6 +441,10 @@ if __name__ == "__main__":
             if args.target_kl is not None and approx_kl > args.target_kl:
                 break
 
+        if args.use_support_system:
+            for name, value in system.update().items():
+                writer.add_scalar(f"support/{name}", value, global_step)
+        
         y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
@@ -463,11 +461,17 @@ if __name__ == "__main__":
         print("SPS:", int(global_step / (time.time() - start_time)))
         writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
 
-        #print("test: ", global_step, save_model_interval, global_step % save_model_interval)
+        first_layer = next(m for m in agent.prediction_network if isinstance(m, torch.nn.Linear))
+
         if global_step >= save_model_interval + last_save_global_step:
             print("save model, global step:", global_step)
             last_save_global_step = global_step
             torch.save(agent.state_dict(), f"runs/{run_name}/model.pt")
+            if args.use_support_system:
+                sample = torch.randperm(args.batch_size, device=device)[:256]
+                sensitivity = system.measure_feature_sensitivity(
+                    agent, b_obs[sample], b_predictions[sample], b_actions[sample].long())
+                system.save(f"runs/{run_name}/support_system", global_step)
     torch.save(agent.state_dict(), f"runs/{run_name}/model.pt")
     envs.close()
 

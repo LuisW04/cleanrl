@@ -4,21 +4,19 @@ import torch
 import torch.nn.functional as F
 from cleanrl_utils.support.context_buffer import ContextBuffer
 from cleanrl_utils.support.dataset_collector import encode_objects
+from cleanrl_utils.support.events import Layout, build_pool, make_window, \
+    time_to_event, event_matrix, pack_countdown, get_targets
+from collections import namedtuple
 import json
 import os
 import csv
-#import sys
-#module_dir = os.path.abspath("~/projects/bachelor-thesis/src")
-#sys.path.insert(0, module_dir)
 
-# activate these imports with: export PYTHONPATH=$PYTHONPATH:~/projects/bachelor-thesis/src
-from label_data import label_file, initial_padding, build_label_config
-from data_analysis import generate_candidate_events
 
 RADII = (0, 8, 32) #(0, 4, 8, 16, 32)
 NEVER = 255 # an event that never occurs
+Column = namedtuple("Column", "name header fmt values group help", defaults=("",))
 
-class SupportBuffer:
+class SupportBuffer: # ring buffer used by the SupportSystem 
     def __init__(self, capacity, num_envs, num_slots, num_labels, obs_shape=(4, 84, 84)):
         self.capacity, self.num_envs = C, E = capacity, num_envs
         self.obs = np.zeros((C, E, *obs_shape), np.uint8)
@@ -27,13 +25,11 @@ class SupportBuffer:
         self.terminations = np.zeros((C, E), bool)
         self.truncations = np.zeros((C, E), bool)
         self.predictions = np.zeros((C, E, num_labels), np.float32) #predictions made during data collection
-        self.labels = np.zeros((C, E, num_labels), np.uint8)
         self.countdown = np.full((capacity, num_envs, num_labels), NEVER, dtype=np.uint8)
         self.rewards = np.zeros((C, E), np.float32)
-        self.gain = np.zeros((C, E), np.float32)
-        self.death = np.zeros((C, E), bool)
+        self.suprise = np.zeros((C, E), np.int8)
         self.total_steps, self.labeled_until = 0, 0 # all steps < labeled_until are labeled
-    
+
     def index(self, start, stop):
         return np.arange(start, stop) % self.capacity
 
@@ -58,34 +54,39 @@ class SupportBuffer:
             return None
         idx = (s[:, None] + np.arange(T)) % self.capacity #[B, T]
         e = e[:, None] #[B, 1]
-        return self.obs[idx, e], self.prev_actions[idx, e], self.labels[idx, e]
+        return self.obs[idx, e], self.prev_actions[idx, e], self.countdown[idx, e]
 
 
 class SupportSystem:
-    def __init__(self, make_model, metadata, num_envs, device, feature_specs=None, buffer_size=100_000, 
+    def __init__(self, make_model, slots, num_envs, device, buffer_size=100_000, 
                  batch_size=64, seq_len=16, updates_per_iter=4, lr=1e-4, ema_tau=0.995, min_samples=20_000, 
                  skill_decay=0.9, stop_fraction=0.2, skill_low=0.1, skill_high=0.7, gate_step_factor=0.05, max_label_corr=0.9,
-                 min_events=30, relevance_window=20_000, relevance_decay=0.9, seed=0, gain_weight=1.0, death_weight=1.0,
-                 relevance_exp=1.0, novelty_exp=1.0, target_rate=0.3, max_horizon=128, outcome_horizon=10):
+                 min_events=30, relevance_window=20_000, relevance_decay=0.9, relevance_floor=0.05, seed=0, gain_weight=1.0, death_weight=1.0, suprise_weight=1.0,
+                 relevance_exp=1.0, novelty_exp=1.0, target_rate=0.3, max_horizon=128, outcome_horizon=10, geometry_events=False,
+                 start_horizon=32, outcomes_as_features=False):
         #TODO instead of this init code pile, one line per variable + explanation comment, grouped thematically
         self.device, self.updates_per_iter, self.rng = device, updates_per_iter, np.random.default_rng(seed)
         self.num_envs, self.batch_size, self.seq_len, self.target_rate = num_envs, batch_size, seq_len, target_rate
         self.min_samples, self.skill_decay, self.ema_tau = min_samples, skill_decay, ema_tau
         self.stop_fraction, self.skill_low, self.skill_high = stop_fraction, skill_low, skill_high
         self.gate_step_factor, self.max_label_corr = gate_step_factor, max_label_corr
-        self.relevance_window, self.relevance_decay = relevance_window, relevance_decay
-        self.max_horizon, self.outcome_horizon = max_horizon, outcome_horizon #TODO maybe determine outcome horizon dynamically
+        self.relevance_window, self.relevance_decay, self.relevance_floor = relevance_window, relevance_decay, relevance_floor
+        self.max_horizon, self.outcome_horizon = max_horizon, outcome_horizon #TODO is outcome horizon still relevant?
         self.min_events = min_events
-        self.horizon = None
-        self.num_slots = metadata["num_slots"]
-        self.outcome_min_positives = min_events * (outcome_horizon + 1) #TODO
-        
-        if feature_specs is not None:   #TODO rework this so that metadata and feature_specs are no longer args at some point
-            self.label_config = build_label_config(metadata, (), feature_specs)
-        else:
-            feature_specs, self.label_config = self._build_features(metadata)
-        self.names = [f["name"] for f in feature_specs]
-        self.L = L = len(self.names)
+        self.sensitivity = None
+        self.num_slots = len(slots)
+        self.outcome_min_positives = min_events * (outcome_horizon + 1)
+   
+        self.layout = Layout.from_slots(slots)
+        self.pool = build_pool(self.layout, geometry_events=geometry_events)
+        self.names = [e.name for e in self.pool]
+        self.L = L = len(self.pool)
+        self.outcomes_as_features = outcomes_as_features
+        self.horizon = np.full(self.L, start_horizon, dtype=np.int64)
+        self.horizon_interval = 5 # change horizons every n updates
+        self.horizon_tolerance = 0.2 # change horizons only if the new value deviates enough from the base value
+        self.horizon_max_step = 0.3 # limits how much horizon can change at once 
+        self.min_horizon = 4 # ignrore events with lower horizon
 
         self.model = make_model(L, seq_len).to(device)
         self.ema = copy.deepcopy(self.model).eval() # exponential moving average of the support model
@@ -95,7 +96,7 @@ class SupportSystem:
         
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr)
         self.context = ContextBuffer(self.ema, num_envs, seq_len, device, feature_mask=torch.arange(L, device=device))
-        self.buffer = SupportBuffer(buffer_size //num_envs, num_envs, metadata["num_slots"], L)
+        self.buffer = SupportBuffer(buffer_size //num_envs, num_envs, self.num_slots, L)
         
         self.gate, self.default = torch.ones(L, device=device), torch.zeros(L, device=device) #default for closed gates
         self.skill, self.rate, self.relevance, self.positives, self.target, self.score = np.zeros(L), np.zeros(L), np.zeros(L), np.zeros(L), np.zeros(L), np.zeros(L)
@@ -104,11 +105,23 @@ class SupportSystem:
         self.rate_free, self.corr_free = 0.5, 0.5 # features with values above the free rates are punished
         self.weight_floor = 0.2 # could be an arg too, used in _gate_target()
 
-        self.gain_weight, self.death_weight = gain_weight, death_weight
         self.relevance_exp, self.novelty_exp = relevance_exp, novelty_exp
 
         self.encoder, self.probe_skill = None, np.zeros(L)
-        self.events_seen = np.zeros(L)
+        self.events_seen, self.explained = np.zeros(L), np.zeros(L)
+        self.update_count = 0
+
+        self.suprise_tolerance = 2.0 # threshold for the levels of suprise outcome events
+        self.suprise_decay, self.td_std = 0.99, None # suprise_decay for ema, td_std used as scale togetjer with suprise tolerance
+        suprise_names = [name for name in self.names if name.startswith("suprise_")]
+        self.outcome_columns = np.array([self.names.index(n) for n in ("reward", "episode_end", *suprise_names)], dtype=int)
+        self.outcome_weights = [gain_weight, death_weight] + [suprise_weight] * len(suprise_names)
+        self.is_outcome = np.isin(np.arange(L), self.outcome_columns) # mask version of outcome_columns
+        self.relevance_by_outcome = None #TODO check if ths is best
+        self.outcome_tags = [self.names[c].replace("reward", "rew").replace("episode_end", "end").replace("suprise_up_", "up").replace("suprise_down_", "dn")
+                             for c in self.outcome_columns] # rew, end, up1, up2, dn1, dn2
+        self.ramp, self.novelty, self.weight = np.zeros(L), np.zeros(L), np.zeros(L) #for logging
+        self.explained_by_outcome = None
 
     @property
     def n_features(self):
@@ -136,16 +149,15 @@ class SupportSystem:
 
     #called once per PPO iteration, labels, trains and returns skalars for TensorBoard
     def update(self):
+        self.update_count += 1
         self._label_new_data()
-        if self.horizon is None: # horizons are computed after min_samples collected
-            if self.buffer.labeled_until * self.num_envs < self.min_samples:
-                return {}
-            self._init_horizons()
+        if self.buffer.labeled_until * self.num_envs >= self.min_samples:
+            if self.update_count % self.horizon_interval == 0:
+                self._update_horizons()
         loss = self._train()
         if self.encoder is not None and self.active.any():
             self._train_probe()
         self._move_gate(self._gate_target())
-        gate = self.gate.cpu().numpy()
         return self.get_scalar_stats(loss)
 
     def get_scalar_stats(self, loss=None):
@@ -161,7 +173,10 @@ class SupportSystem:
             "relevance_mean_selected": mean(self.relevance, sel),
             "gate_mean_active": mean(gate, act),
             "gate_mean_selected": mean(gate, sel),
-            "gate_sum": float(gate.sum())
+            "gate_sum": float(gate.sum()),
+            "relevance/overlap_up": self._relevance_overlap("up1", "up2"),
+            "relevance/overlap_dn": self._relevance_overlap("dn1", "dn2"),
+            "relevance/overlap_rew_up1": self._relevance_overlap("rew", "up1")
         }
         if self.encoder is not None:
             stats["probe_mean_skill_active"] = mean(self.probe_skill, act)
@@ -182,92 +197,107 @@ class SupportSystem:
             changed[:, i] = prediction[shuffle, i]
             _, logp, _, value = agent.get_action_and_value(obs, changed, action)
             result.append((logp - base_logp).abs().mean() + (value.flatten() - base_value.flatten()).abs().mean())
+    
         self.sensitivity = torch.stack(result).cpu().numpy() # [L]
+
+    def store_suprise(self, deltas, rewards): # both [T, E]
+        T, buf = len(deltas), self.buffer
+        rows = buf.index(buf.total_steps - 1 - T, buf.total_steps - 1)
+        reward_rows = buf.index(buf.total_steps - T, buf.total_steps) # reward of transition s -> s+1 is at idx s+1
+        assert np.allclose(buf.rewards[reward_rows], rewards.detach().cpu().numpy()), "store_suprise: row missmatch" # arg rewards only used for this check
+        d, decay = deltas.detach().cpu().numpy(), self.suprise_decay
+        std, size = float(d.std()), np.abs(d)
+        self.td_std = std if self.td_std is None else decay * self.td_std + (1 - decay) * std
+        level = (size > self.suprise_tolerance * self.td_std).astype(np.int8)
+        level += (size > 1.5 * self.suprise_tolerance * self.td_std).astype(np.int8)
+        self.buffer.suprise[rows % self.buffer.capacity] = np.sign(d).astype(np.int8) * level
 
     def save(self, path_prefix, global_step):
         torch.save({"model": self.model.state_dict(), "ema": self.ema.state_dict()}, f"{path_prefix}.pt")
         #maybe add model config data here as json
-        table = self.feature_table()
-        self.write_table(f"{path_prefix}_table.txt", global_step, table)
-        self.append_log(f"{path_prefix}_log.csv", global_step, table)
+        self.write_table(f"{path_prefix}_table.txt", global_step)
+        self.append_log(f"{path_prefix}_log.csv", global_step)
 
-    def feature_table(self): # generates a table with all stats for each feature
-        gate = self.gate.detach().cpu().numpy()
-        rows = []
-        correlation = self.label_corr.copy()
-        np.fill_diagonal(correlation, 0.0)
-        partner = correlation.argmax(axis=1)
-        for i, name in enumerate(self.names):
-            row = {"name": name, "active": bool(self.active[i]), "selected": bool(self.selected[i]),
-                   "gate": float(gate[i]), "target": float(self.target[i]), "score": float(self.score[i]), 
-                   "skill": float(self.skill[i]), "relevance": float(self.relevance[i]), "rate": float(self.rate[i]),
-                   "horizon": int(self.horizon[i]), "most_similar": self.names[partner[i]], "similar_corr": float(correlation[i, partner[i]])}
-            if self.encoder is not None:
-                row["probe_skill"] = float(self.probe_skill[i])
-            if self.sensitivity is not None:
-                row["agent_sensitivity"] = float(self.sensitivity[i])
-            rows.append(row)
-        return rows
-
-    def write_table(self, path, step, table):
-        rows = sorted(table, key=lambda r: -r["gate"])
-        lines = [f"global_step={step} | flag: (* selected, . active, x inactive), gate: weight of feature,",
-                 "target: goal value for gate, score: determines target, skill: how well SupportSystem predicts feature",
-                 "rel(evance): how correlated is feature with gain/death, probe: how well can agent alone predict the feature ",
-                 "rate: feature frequence, corr: highest correlation to other feature, agent: how sensitive is agent to feature",
-                 "    gate  target score  skill   rel   probe   rate horizon corr  agent  name  (similar feature)"]
+    def write_table(self, path, step, groups=("core", "score", "quality", "relevance", "stats", "outcomes", "outcomes_raw")):
+        rows, columns = self._feature_table()
+        shown = [c for c in columns if c.group in groups and not np.isnan(c.values).all()]
+        width = {c.name: max(len(c.header), len(c.fmt.format(1.0)) + 1) for c in shown}
+        nr = lambda r, key: 0.0 if np.isnan(r.get(key, 0.0)) else r.get(key, 0.0)
+        rows = sorted(rows, key=lambda r: (not r["selected"], not r["active"], -nr(r, "gate"), -nr(r, "target"), -nr(r, "score"), -nr(r, "skill")))
+        show_via = "relevance" in groups #TODO maybe add via as relevance column
+        lines = [f"global_step={step}, update_count={self.update_count} | flag: (# selected, . active)"]
+        lines += [f"{c.header}: {c.help}" for c in shown] + ["=" * 100]
+        lines.append("  " + " ".join(c.header.rjust(width[c.name]) for c in shown) + (" via " if show_via else " ") + "name (similar feature)")
+        inactive = []
         for r in rows:
-            flag = "*" if r["selected"] else ("." if r["active"] else "x")
-            probe, agent = np.clip(r.get("probe_skill", float("nan")), -9.99, 1), r.get("agent_sensitivity", float("nan"))
-            lines.append(f"{flag} {r['gate']:6.2f} {r['target']:6.2f} {r['score']:6.2f} "
-                         f"{r['skill']:6.2f} {r['relevance']:6.2f} "
-                         f"{probe:6.2f} {r['rate']:7.2%}  {r['horizon']:03d} {r['similar_corr']:5.2f} "
-                         f"{agent:6.2f} {r['name']} ({r['most_similar']})")
+            if not r["active"]:
+                inactive.append(r["name"]); continue
+            cells = " ".join(c.fmt.format(r[c.name]).rjust(width[c.name]) for c in shown)
+            lines.append(f"{'#' if r['selected'] else '.'} {cells} " + (f"{r['via']:>4} " if show_via else "") 
+                         + f"{r['name']} ({r['most_similar']}, {r['similar_corr']:.2f})")
+        lines.append(f"inactive features ({len(inactive)}): {inactive}")
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
-    def append_log(self, path, step, table):
+    def append_log(self, path, step):
+        rows, columns = self._feature_table()
+        fields = ["step", "name", "active", "selected", "via"] +[c.name for c in columns]
         new_file = not os.path.exists(path)
         with open(path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             if new_file:
-                writer.writerow(["step", "name", "active", "selected", "gate", "skill", "relevance", "probe_skill", "rate", "horizon", "agent"])
-            for r in table:
-                writer.writerow([step, r["name"], int(r["selected"]), round(r["gate"], 4), round(r["target"], 4), round(r["score"], 4),
-                                round(r["skill"], 4), round(r["relevance"], 4), round(r.get("probe_skill", float("nan")), 4),
-                                f"{r['rate']:.2e}", r["horizon"], round(r.get("agent_sensitivity", float("nan")), 4)])
+                writer.writeheader()
+            for r in rows:
+                record = {k: (float(f"{v:.5g}") if isinstance(v, (float, np.floating)) else v) for k, v in r.items()}
+                record.update(step=step, active=int(r["active"]), selected=int(r["selected"]))
+                writer.writerow(record)
 
     # private methods ==================
 
-    @staticmethod
-    def _build_features(metadata, player_category="Player", radii=RADII):
-        label_config = build_label_config(metadata, (), None, True)
-        feature_specs = generate_candidate_events(label_config, player_category, radii)
-        label_config["llm_features"] = feature_specs # since old code is reused here, the name "llm_features" is misleading
-        return feature_specs, label_config
-
-    def _init_horizons(self):
-        buf = self.buffer
-        low = max(0, buf.total_steps - buf.capacity)
-        idx = buf.index(low, buf.labeled_until)
-        countdown = buf.countdown[idx] # uint8 [n, E, L]
-        self.horizon = self._choose_horizons(countdown.reshape(-1, self.L))
-        targets = countdown <= self.horizon
-        buf.labels[idx] = targets # label afterwards, since we now know the horizons
-        self._accumulate_label_statistics(targets) 
-
-
-    # computes per label max horizon with event_rate <= target_rate. countdown: unit8 [N, L] (NEVER = 255)
-    def _choose_horizons(self, countdown, power_of_two=False):
-        horizon = np.empty(self.L, dtype=int)
-        for label in range(self.L):
-            counts = np.bincount(countdown[:, label], minlength=NEVER+1)[:self.max_horizon + 1]
-            rate_at = counts.cumsum() / len(countdown)
-            horizon[label] = max((rate_at <= self.target_rate).sum() - 1, 1)
-        if power_of_two:
-            horizon = np.clip(2 ** np.round(np.log2(horizon)).astype(int), 1, self.max_horizon)
-        return horizon
-
+    def _columns(self): # for logging the data
+        def arr(x):
+            if x is None:
+                return np.full(self.L, np.nan)
+            return (x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)).astype(float)
+        g = lambda name: getattr(self, name, None)
+        by_outcome = g("relevance_by_outcome")
+        columns = [
+            Column("gate", "gate", "{:6.2f}", arr(g("gate")), "core", "weight of F"),
+            Column("target", "target", "{:6.2f}", arr(g("target")), "core", "goal value for gate"),
+            Column("score", "score", "{:6.2f}", arr(g("score")), "core", "determines target (based on ramp, weight)"),
+            Column("ramp", "ramp", "{:6.2f}", arr(g("ramp")), "score", "skill scaled and clipped by skill_low/high"),
+            Column("novelty", "nov", "{:6.2f}", arr(g("novelty")), "score", "normalized difference of skill and probe skill"),
+            Column("weight", "w", "{:6.2f}", arr(g("weight")), "score", "weighted prod of relevance, novelty and rate_factor"),
+            Column("skill", "skill", "{:6.2f}", arr(g("skill")), "quality", "how well SupportSystem predicts F"),
+            Column("probe_skill", "probe", "{:6.2f}", np.clip(arr(g("probe_skill")), -9.99, 1.0), "quality", "how well Agent alone predicts F"),
+            Column("agent_sensitivity", "agent", "{:8.1e}", arr(g("sensitivity")), "quality", "how sensitive is Agent to F"),
+            Column("relevance", "rel", "{:6.2f}", arr(g("relevance")), "relevance", "explained, normalized per outcome"),
+            Column("explained", "expl", "{:6.2f}", arr(g("explained")), "relevance", "proportion of outcome uncertainty explained by F"),
+            Column("rate", "rate", "{:7.2%}", arr(g("rate")), "stats", "frequency of F"),
+            Column("horizon", "hor", "{:4.0f}", arr(g("horizon")), "stats", "prediction horizon"),
+            Column("events", "events", "{:7.1f}", arr(g("events_seen")), "stats", "decayed event count"),
+        ]
+        for k, tag in enumerate(self.outcome_tags):
+            columns.append(Column(f"rel_{tag}", f"r_{tag}", "{:5.2f}", arr(None if by_outcome is None else by_outcome[:, k]), "outcomes", f"relevance via {tag}")) #TODO rename by_outcome to rel_by_outcome
+            columns.append(Column(f"expl_tag", f"e_{tag}", "{:5.2f}", arr(None if self.explained_by_outcome is None else self.explained_by_outcome[:, k]), "outcomes_raw", f"explained via {tag} (raw)"))
+        return columns
+    
+    def _feature_table(self): #TODO merge this with _columns?
+        columns = self._columns()
+        selected = np.asarray(getattr(self, "selected", np.zeros(self.L)), dtype=bool)
+        correlation = self.label_corr.copy()
+        np.fill_diagonal(correlation, 0.0)
+        partner = correlation.argmax(axis=1)
+        by_outcome = getattr(self, "relevance_by_outcome", None)
+        rows = []
+        for i, name in enumerate(self.names):
+            row = {c.name: c.values[i] for c in columns}
+            row.update(name=name, active=bool(self.active[i]), selected=bool(self.selected[i]),
+                       most_similar=self.names[partner[i]], similar_corr=float(correlation[i, partner[i]]),
+                       via=self.outcome_tags[int(np.argmax(by_outcome[i]))] if by_outcome is not None and by_outcome[i].max() > 0 else "---")
+            rows.append(row)
+        return rows, columns
+    
     def _future_outcomes(self, rewards, terminations, truncations): # features that correlate with outcomes are more useful
         num_frames = rewards.shape[0]
         gain = np.zeros_like(rewards) # dtype=np.float32
@@ -302,28 +332,27 @@ class SupportSystem:
         gate = self.gate.cpu().numpy()
         self.set_gate(gate + self.gate_step_factor * (target_gate - gate))
 
-    def _gate_target(self): #legacy gates: return np.ones_like(self.L) #return np.clip(self.skill / self.skill_target, 0, 1)
-        ramp = np.clip((self.skill - self.skill_low) / (self.skill_high - self.skill_low), 0.0, 1.0) # _/‾ shape
+    def _gate_target(self):
+        self.ramp = np.clip((self.skill - self.skill_low) / (self.skill_high - self.skill_low), 0.0, 1.0) # _/‾ shape
         self.relevance = self._relevance()
-        eligible = self.active & (ramp > 0) #exclude inactive/unskilled events for relevance normalization
-        novelty = 1.0 - np.clip(self.probe_skill, 0.0, 1.0)
+        # eligible = self.active & (self.ramp > 0) #exclude inactive/unskilled events for relevance normalization
+        self.novelty = np.clip((self.skill - self.probe_skill) / np.maximum(self.skill, 0.05), 0.0, 1.0)
         rate_factor = np.clip((1.0 - self.rate) / (1.0 - self.rate_free), 0.0, 1.0)
-        weight = self.relevance ** self.relevance_exp * novelty ** self.novelty_exp * rate_factor
-        w_max = weight[eligible].max() if weight[eligible].any() else 0.0
-        weight = np.clip(weight / max(w_max, self.weight_floor), 0.0, 1.0) if w_max > 0 else np.zeros(self.L)
-        score = ramp * weight * self.active
-        return self._select_features(score)
+        self.weight = self.relevance ** self.relevance_exp * self.novelty ** self.novelty_exp * rate_factor
+        self.score = self.ramp * self.weight * self.active
+        return self._select_features()
 
-    def _select_features(self, score): # sets self.selected, returns target for each feature
+    def _select_features(self): # sets self.selected, returns target for each feature
+        self._update_label_corr()
         MIN_GATE = 0.01
-        remaining = score > 0 # all valid features that have not been selected yet
+        remaining = self.score > 0 # all valid features that have not been selected yet
         self.selected = np.zeros(self.L, dtype=bool)
         target = np.zeros(self.L)
         max_corr = np.zeros(self.L) # highest correlation with an already selected feature
         first = None # stop the loop after effectiveness drops below stop_fraction of first effectiveness
         while True:
             penalty = np.clip((max_corr - self.corr_free) / max(1.0 - self.corr_free, 1e-6), 0.0, 1.0)
-            effective = score * (1 - penalty) * remaining
+            effective = self.score * (1 - penalty) * remaining
             i = int(effective.argmax())
             if first is None:
                 first = effective[i]
@@ -335,36 +364,52 @@ class SupportSystem:
         self.target = target
         return target
 
-    def _relevance(self):
+    def _relevance(self): # measures correlation between each feature and each outcome
         buf = self.buffer
         low = max(0, buf.total_steps - buf.capacity, buf.labeled_until - self.relevance_window)
         if buf.labeled_until - low < 2:
             return self.relevance
-        idx = buf.index(low, buf.labeled_until)
-        labels = buf.labels[idx].reshape(-1, self.L).astype(np.float32) # [N, L], N=Tw*E, Tw= Steps/Window
-        outcomes = np.stack([buf.gain[idx].reshape(-1), buf.death[idx].reshape(-1)], axis=1) # [N, 2]
-        outcomes = (outcomes > 0).astype(np.float32)
-
-        n, e = len(labels), 1e-12
-        p_label = labels.mean(axis=0)[:, None] # [L, 1]
-        p_outcome = outcomes.mean(axis=0)[None, :] # [1, 2]
-        p_both = labels.T @ outcomes / n # [L, 2] = P(label=1 and outcome=1)
-        i_label, i_outcome = 1 - p_label, 1 - p_outcome # inverses
-        joints = [p_both, p_label - p_both, p_outcome - p_both, i_label - p_outcome + p_both]
-        prods = [p_label * p_outcome, p_label * i_outcome, i_label * p_outcome, i_label * i_outcome]
-        mutual_information = sum(np.maximum(joint, 0) * np.log((np.maximum(joint, 0) + e) / (prod + e))
-            for joint, prod in zip(joints, prods))
-        outcome_entropy = -(p_outcome * np.log(p_outcome + e) + i_outcome * np.log(i_outcome + e))
-        explained_fraction = np.clip(mutual_information / np.maximum(outcome_entropy, 1e-9), 0.0, 1.0)
-        
-        reward_events, death_events = (buf.rewards[idx] > 0).sum(), buf.terminations[idx].sum()
-        explained_fraction[:, np.array([reward_events, death_events]) < self.min_events] = 0.0 # exclude rare events for stability
-        outcome_weights = np.array([self.gain_weight, self.death_weight])[None, :]
-        relevance = (explained_fraction * outcome_weights).max(axis=1) # [L] biggest correlation per feature
-
-        relevance[self.events_seen < self.min_events] = 0
+        countdown = buf.countdown[buf.index(low, buf.labeled_until)].reshape(-1, self.L)
+        columns = np.flatnonzero(self.active & ~self.is_outcome & (self.horizon >= self.min_horizon))
+        relevance, self.explained = np.zeros(self.L), np.zeros(self.L)
+        if len(columns > 0):
+            horizon = self.horizon[columns][None, :]
+            labels = (countdown[:, columns] <= horizon).astype(np.float32)
+            p_label, i_label, e = labels.mean(axis=0), 1 - labels.mean(axis=0), 1e-12
+            per_outcome = []
+            explained_list = [] # for logging only
+            for weight, outcome in zip(self.outcome_weights, self.outcome_columns):
+                if self.events_seen[outcome] < self.min_events:
+                    per_outcome.append(np.zeros(len(columns)))
+                    explained_list.append(np.zeros(len(columns))); continue
+                y = (countdown[:, [outcome]] <= horizon).astype(np.float32)
+                p_outcome = y.mean(axis=0); i_outcome = 1 - p_outcome
+                p_both = (labels * y).mean(axis=0)
+                joints = [p_both, p_label - p_both, p_outcome - p_both, i_label - p_outcome + p_both]
+                prods = [p_label * p_outcome, p_label * i_outcome, i_label * p_outcome, i_label * i_outcome]
+                mutual_information = sum(np.maximum(j, 0) * np.log((np.maximum(j, 0) + e) / (p + e))
+                            for j, p in zip(joints, prods))
+                entropy = -(p_outcome * np.log(p_outcome + e) + i_outcome * np.log(i_outcome + e))
+                explained = np.clip(mutual_information / np.maximum(entropy, 1e-9), 0.0, 1.0)
+                explained_list.append(explained)
+                per_outcome.append(weight * explained / max(explained.max(), self.relevance_floor))
+            self.explained[columns] = np.max(explained_list, axis=0)
+            self.explained_by_outcome = np.zeros((self.L, len(self.outcome_tags))) #TODO all vals are the same
+            self.explained_by_outcome[columns] = np.stack(explained_list, axis=1) # [L, O]
+            self.relevance_by_outcome = np.zeros((self.L, len(per_outcome)))
+            self.relevance_by_outcome[columns] = np.stack(per_outcome, axis=1)
+            relevance[columns] = self.relevance_by_outcome[columns].max(axis=1)
+        relevance[self.outcome_columns] = 1.0 if self.outcomes_as_features else 0.0
         d = self.relevance_decay
         return relevance if not self.relevance.any() else d * self.relevance + (1 - d) * relevance
+
+    def _relevance_overlap(self, tag_a, tag_b): # how much overlap is between the different outcomes
+        if self.relevance_by_outcome is None:
+            return 0
+        a = self.relevance_by_outcome[:, self.outcome_tags.index(tag_a)]
+        b = self.relevance_by_outcome[:, self.outcome_tags.index(tag_b)]
+        total = np.maximum(a, b).sum()
+        return float(np.minimum(a, b).sum() / total) if total > 0 else 0.0
 
     def _get_objects(self, envs):
         return encode_objects([e.unwrapped.objects for e in envs.envs], self.num_slots)
@@ -375,38 +420,33 @@ class SupportSystem:
         start = buf.labeled_until
         if ready <= start:
             return
-        idx = buf.index(start, buf.total_steps)
-        countdown, _, _, _ = label_file(buf.objects[idx], buf.truncations[idx], buf.terminations[idx],
-                                        initial_padding(buf.objects[idx]), None, self.label_config) 
-        assert countdown.shape[2] == self.L, f"{countdown.shape[2]} (labels) does not match {self.L} (features)"
-        n = ready - start
-        countdown = countdown[:n]
-        countdown =  np.where((countdown < 0) | (countdown > self.max_horizon), NEVER, countdown).astype(np.uint8)
-        buf.countdown[idx[:n]] = countdown
-        self.events_seen = self.stats_decay * self.events_seen + (countdown == 0).sum(axis=(0, 1))
+        first = max(0, start - 1) # start - 1 because of prev_objects
+        idx = buf.index(first, buf.total_steps)
+        window = make_window(buf.objects[idx], buf.rewards[idx], buf.terminations[idx], buf.truncations[idx], buf.suprise[idx])
+        countdown = time_to_event(self.pool, window, self.layout)
+        skip, n = start - first, ready - start 
+        new = idx[skip:skip + n]
+        countdown = pack_countdown(countdown[skip:skip + n]) # uint8 [n, E, L]
+        buf.countdown[new] = countdown
         buf.labeled_until = ready
-        gain, death = self._future_outcomes(buf.rewards[idx], buf.terminations[idx], buf.truncations[idx])
-        buf.gain[idx[:n]], buf.death[idx[:n]] = gain[:n], death[:n]
-        if self.horizon is None:
-            return
-        targets = countdown <= self.horizon #((countdown[:n] >= 0) & (countdown[:n] <= self.horizon)).astype(np.uint8) # [n, E, L]
-        buf.labels[idx[:n]] = targets
-        self._update_skill(buf.predictions[idx[:n]], targets) # evaluate support model using newly labeled data
+        self.events_seen = self.stats_decay * self.events_seen + (countdown == 0).sum(axis=(0, 1))
+        targets = get_targets(countdown, self.horizon)
+        self._update_skill(buf.predictions[new], targets) # evaluate support model using newly labeled data
         if self.encoder is not None:
-            self._update_probe_skill(buf.obs[idx[:n]], targets)
+            self._update_probe_skill(buf.obs[new], targets)
         self._accumulate_label_statistics(targets)
 
     def _accumulate_label_statistics(self, targets): # targets [n, E, L]
-        x = targets.reshape(-1, self.L).astype(np.float64) # [n*E, L]
+        x = targets.reshape(-1, self.L).astype(np.float32) # [n*E, L]
         d = self.stats_decay
-        self.n_seen = d * self.n_seen + len(x) #TODO n_seen vs events_seen vs sum_x
+        self.n_seen = d * self.n_seen + len(x)
         self.sum_x = d * self.sum_x + x.sum(axis=0)
         self.sum_xy = d * self.sum_xy + x.T @ x
         self.rate = self.sum_x / self.n_seen
+        self.default = torch.as_tensor(self.rate, dtype=torch.float32, device=self.device)
         activate = self.events_seen >= self.min_events
         deactivate = self.events_seen < 0.5 * self.min_events
         self.active = (self.active | activate) & ~deactivate
-        self._update_label_corr()
         
     def _update_skill(self, predictions, targets):
         p = np.clip(predictions, 1e-6, 1 - 1e-6).reshape(-1, self.L) #clipping to prevent log(0)
@@ -420,19 +460,46 @@ class SupportSystem:
         else:
             self._loss_ema = self.skill_decay * self._loss_ema + (1 - self.skill_decay) * loss
             self._base_ema = self.skill_decay * self._base_ema + (1 - self.skill_decay) * base
-        self.default = torch.as_tensor(self.rate, dtype=torch.float32, device=self.device)
         self.skill = np.where(self._base_ema > 1e-3, 1 - self._loss_ema / np.maximum(self._base_ema, 1e-3), 0)
 
     def _update_label_corr(self):
+        if self.n_seen < 1:
+            return
         mean = self.sum_x / self.n_seen
         cov = self.sum_xy / self.n_seen - np.outer(mean, mean)
         var = np.diag(cov).copy()
-        std = np.sqrt(np.maximum(var, 1e-12))
-        corr = np.abs(cov / np.outer(std, std)) # abs because negatively correlated labels are also redundant
         constant = var < 1e-8 # almost never/always positive => no correlation
+        std = np.sqrt(np.where(constant, 1.0, var))
+        corr = np.clip(np.abs(cov / np.outer(std, std)), 0.0, 1.0) # abs because negatively correlated labels are also redundant
         corr[constant, :] = 0.0
         corr[:, constant] = 0.0
         self.label_corr = corr
+
+    def _update_horizons(self):
+        buf = self.buffer
+        low = max(0, buf.total_steps - buf.capacity, buf.labeled_until - self.relevance_window)
+        if buf.labeled_until - low < 2:
+            return
+        proposed = self._choose_horizons(buf.countdown[buf.index(low, buf.labeled_until)].reshape(-1, self.L))
+        log_now, log_proposed = np.log(self.horizon), np.log(np.maximum(proposed, 1))
+        diff = log_proposed - log_now
+        step = np.clip(diff, -self.horizon_max_step, self.horizon_max_step)
+        moved = np.exp(log_now + step)
+        new = np.where(step > 0, np.ceil(moved), np.floor(moved))
+        new = np.clip(new, 1, self.max_horizon).astype(np.int64)
+        change = (self.events_seen >= self.min_events) & (np.abs(diff) > self.horizon_tolerance)
+        self.horizon = np.where(change, new, self.horizon)
+
+    # computes per label max horizon with event_rate <= target_rate. countdown: unit8 [N, L] (NEVER = 255)
+    def _choose_horizons(self, countdown, power_of_two=False):
+        horizon = np.empty(self.L, dtype=int)
+        for label in range(self.L):
+            counts = np.bincount(countdown[:, label], minlength=NEVER+1)[:self.max_horizon + 1]
+            rate_at = counts.cumsum() / len(countdown)
+            horizon[label] = max((rate_at <= self.target_rate).sum() - 1, 1)
+        if power_of_two:
+            horizon = np.clip(2 ** np.round(np.log2(horizon)).astype(int), 1, self.max_horizon)
+        return horizon
 
     def _train(self):
         if not self.active.any():
@@ -447,7 +514,8 @@ class SupportSystem:
             batch = buf.sample_windows(self.rng, self.batch_size, self.seq_len)
             if batch is None:
                 break
-            obs, actions, targets = (torch.as_tensor(x, device=self.device) for x in batch)
+            obs, actions, countdown = (torch.as_tensor(x, device=self.device) for x in batch)
+            targets = get_targets(countdown, self.horizon)
             logits = self.model(obs, actions) # [B, T, L] 
             bce = F.binary_cross_entropy_with_logits(logits, targets.float(), reduction="none")
             loss = (bce * active).sum() / (active.sum() * logits.shape[0] * logits.shape[1])
@@ -476,15 +544,19 @@ class SupportSystem:
             p = torch.sigmoid(self.probe(self._encode(obs))).cpu().numpy()
         p = np.clip(p, 1e-4, 1 - 1e-4)
         loss = -(y * np.log(p) + (1 - y) * np.log(1 - p)).mean(axis=0)
-        rate = np.clip(self.rate, 1e-6, 1 - 1e-6)
+        rate = np.clip(y.mean(axis=0), 1e-6, 1 - 1e-6)
         base = -(rate * np.log(rate) + (1 - rate) * np.log(1 - rate))
         skill = np.where(base > 1e-3, 1 - loss / np.maximum(base, 1e-3), 0.0)
         self.probe_skill = self.skill_decay * self.probe_skill + (1 - self.skill_decay) * skill
 
     def _train_probe(self):
-        obs, _, labels = self.buffer.sample_windows(self.rng, 256, 1)
+        batch = self.buffer.sample_windows(self.rng, 256, 1)
+        if batch is None:
+            return
+        obs, _, countdown = batch
+        targets = get_targets(countdown, self.horizon)
         h = self._encode(np.asarray(obs[:, 0].cpu() if torch.is_tensor(obs) else obs[:, 0]))
-        y = torch.as_tensor(labels[:, 0], dtype=torch.float32, device=self.device)
+        y = torch.as_tensor(targets[:, 0], dtype=torch.float32, device=self.device)
         a = torch.as_tensor(self.active, dtype=torch.float32, device=self.device)
         bce = torch.nn.functional.binary_cross_entropy_with_logits(self.probe(h), y, reduction="none")
         loss = (bce * a).sum() / (a.sum().clamp(min=1) * len(y))

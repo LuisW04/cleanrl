@@ -40,7 +40,6 @@ support_model_name =  "sq_llm" #"sq_seqlen32"
 feature_mask = np.array(range(5)) #np.array([6, 7, 8, 9]) #np.array(range(6)) #np.array(range(22))
 #metadata_path = "support_metadata/seaquest_metadata.json" 
 feature_spec_path = None #"support_metadata/divers_collected_feature.json" #"support_metadata/llm_features_1.json"
-save_model_interval = 100_000
 last_save_global_step = 0
 
 @dataclass
@@ -107,12 +106,15 @@ class Args:
     """the number of iterations (computed in runtime)"""
 
     #support model/system
-    support_horizon: int = 10
-    support_top_k: Optional[int] = None
     use_support_model: bool = False
+    support_horizon: int = 10
+    save_model_interval: int = 100_000
+    
     use_support_system: bool = False
-    novelty_exponent : float = 0.0  
-
+    novelty_exponent: float = 0.5  
+    geometry_events: bool = False # if True, SupportSystem has additional events
+    relevance_floor: float = 0.05
+    suprise_weight: float = 1.0
 
 def make_env(env_id, idx, capture_video, run_name):
     def thunk():
@@ -195,7 +197,7 @@ if __name__ == "__main__":
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.use_support_model and args.use_support_system:
         raise ValueError("cannot use external support model and support system simultaneously.")
-    if not args.use_support_system and args.support_top_k:
+    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0):
         raise ValueError("Support System args provided but Support System was not enabled.")
     if args.track:
         import wandb
@@ -239,15 +241,15 @@ if __name__ == "__main__":
     elif args.use_support_system:
         envs.reset(seed=args.seed)
         slots=build_slots(envs.envs[0].unwrapped)
-        metadata = {"num_slots": len(slots), "slots": slots} #json.load(open(metadata_path))
-        feature_specs = None if feature_spec_path is None else json.load(open(feature_spec_path))["features"] 
+        #metadata = {"num_slots": len(slots), "slots": slots} #json.load(open(metadata_path))
+        #feature_specs = None if feature_spec_path is None else json.load(open(feature_spec_path))["features"] 
         system = SupportSystem(lambda n_labels, T: PredictionTransformer(n_labels=n_labels, n_actions=envs.single_action_space.n, max_len=T), 
-                               metadata, args.num_envs, device, feature_specs=feature_specs, novelty_exp=args.novelty_exponent)
+                               slots, args.num_envs, device, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight)
         n_features = system.n_features
     else:
         n_features = 0
     
-    agent = Agent(envs, args.use_support_model, n_features).to(device)
+    agent = Agent(envs, args.use_support_model or args.use_support_system, n_features).to(device)
     if args.use_support_system:
         system.set_encoder(agent.network)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
@@ -358,21 +360,28 @@ if __name__ == "__main__":
                         writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
                         writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
 
-        # bootstrap value if not done
-        with torch.no_grad():
-            next_value = agent.get_value(next_obs, next_prediction).reshape(1, -1)
-            advantages = torch.zeros_like(rewards).to(device)
-            lastgaelam = 0
-            for t in reversed(range(args.num_steps)):
-                if t == args.num_steps - 1:
-                    nextnonterminal = 1.0 - next_done
-                    nextvalues = next_value
-                else:
-                    nextnonterminal = 1.0 - dones[t + 1]
-                    nextvalues = values[t + 1]
-                delta = rewards[t] + args.gamma * nextvalues * nextnonterminal - values[t]
-                advantages[t] = lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
-            returns = advantages + values
+            # bootstrap value if not done
+            with torch.no_grad():
+                next_value = agent.get_value(next_obs, next_prediction).reshape(1, -1)
+                advantages = torch.zeros_like(rewards).to(device)
+                if args.use_support_system:
+                    deltas = torch.zeros_like(rewards)
+                lastgaelam = 0
+
+                for t in reversed(range(args.num_steps)):
+                    if t == args.num_steps - 1:
+                        nextnonterminal = 1.0 - next_done
+                        nextvalues = next_value
+                    else:
+                        nextnonterminal = 1.0 - dones[t + 1]
+                        nextvalues = values[t + 1]
+                    delta = rewards[t] + args.gamma * nextvalues * nextnonterminal - values[t]
+                    if args.use_support_system:
+                        deltas[t] = delta
+                    advantages[t] = lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
+                returns = advantages + values
+        if args.use_support_system:
+            system.store_suprise(deltas, rewards)
 
         # flatten the batch
         b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
@@ -463,7 +472,7 @@ if __name__ == "__main__":
 
         first_layer = next(m for m in agent.prediction_network if isinstance(m, torch.nn.Linear))
 
-        if global_step >= save_model_interval + last_save_global_step:
+        if global_step >= args.save_model_interval + last_save_global_step:
             print("save model, global step:", global_step)
             last_save_global_step = global_step
             torch.save(agent.state_dict(), f"runs/{run_name}/model.pt")

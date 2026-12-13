@@ -53,8 +53,8 @@ def _observe_slots(oc_env, classes, table_no_hud, steps):
     #TODO this can be improved by adding categories that we know exist but they aren't seen in the observed data
     return [
         {"category": c, "is_hud": c not in table_no_hud, "is_value": issubclass(classes[c], ValueObject)}
-        if c is not None else {"category": "Unseen", "is_hud": True, "is_value": False}
-        for c in observed]
+        if c is not None and c in classes else {"category": "Unseen", "is_hud": True, "is_value": False}
+        for c in observed] #added "and c in classes" because of MarioBros "Level" would trow KeyError
 
 class DatasetCollector: 
     def __init__(self, buffer_size, num_envs, obs_space, action_space, num_objects=14, obj_feature_dim=5):

@@ -22,7 +22,7 @@ from cleanrl_utils.atari_wrappers import (  # isort:skip
 )
 
 from typing import Optional
-from cleanrl_utils.support.dataset_collector import DatasetCollector, build_slots
+from cleanrl_utils.support.dataset_collector import DatasetCollector
 from cleanrl_utils.support.support_models import PredictionTransformer
 from cleanrl_utils.support.context_buffer import ContextBuffer
 from cleanrl_utils.support.support_system import SupportSystem
@@ -107,10 +107,11 @@ class Args:
 
     #support model/system
     use_support_model: bool = False
-    support_horizon: int = 10
     save_model_interval: int = 100_000
     
     use_support_system: bool = False
+    seq_len: int = 16
+    stop_fraction: float = 0.2 # limits the number of selected features (could also use top_k instead)
     novelty_exponent: float = 0.5  
     geometry_events: bool = False # if True, SupportSystem has additional events
     relevance_floor: float = 0.05
@@ -197,7 +198,7 @@ if __name__ == "__main__":
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.use_support_model and args.use_support_system:
         raise ValueError("cannot use external support model and support system simultaneously.")
-    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0):
+    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0 or args.seq_len != 16 or args.stop_fraction != 0.2):
         raise ValueError("Support System args provided but Support System was not enabled.")
     if args.track:
         import wandb
@@ -239,12 +240,9 @@ if __name__ == "__main__":
         context_buffer = ContextBuffer(model=support_model, num_envs=args.num_envs, T=config["seq_len"], device=device, feature_mask=feature_mask) 
         n_features = len(feature_mask)
     elif args.use_support_system:
-        envs.reset(seed=args.seed)
-        slots=build_slots(envs.envs[0].unwrapped)
-        #metadata = {"num_slots": len(slots), "slots": slots} #json.load(open(metadata_path))
-        #feature_specs = None if feature_spec_path is None else json.load(open(feature_spec_path))["features"] 
+        envs.reset(seed=args.seed) #TODO dont pass lambda as arg
         system = SupportSystem(lambda n_labels, T: PredictionTransformer(n_labels=n_labels, n_actions=envs.single_action_space.n, max_len=T), 
-                               slots, args.num_envs, device, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight)
+                               envs.envs[0].unwrapped, args.num_envs, device, stop_fraction=args.stop_fraction, seq_len=args.seq_len, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight)
         n_features = system.n_features
     else:
         n_features = 0

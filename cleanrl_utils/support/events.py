@@ -24,7 +24,7 @@ class Layout:
                 continue # ignore hud objects without value
             else:
                 slots_of.setdefault(slot["category"], []).append(index)
-        assert player in slots_of, f"No category {player} in the layout" #TODO are there atari games without player?
+        #assert player in slots_of, f"No category {player} in the layout" #TODO not sure if games without player behave properly
         return cls(slots_of, value_slot_of, player)
 
 
@@ -69,7 +69,8 @@ def box_distance(a, b):
     return np.hypot(gap_x, gap_y) # 0 iff touching/overlapping
 
 def category_distance(objects, slots_a, slots_b): # [F, E]: min dist between any 2 objects
-    a, b = objects[:, :, slots_a, None, :], objects[:, :, slots_b, None, :]
+    a = objects[:, :, slots_a][:, :, :, None, :] # [N, E, Sa, 1, 5]   
+    b = objects[:, :, slots_b][:, :, None, :, :] # [N, E, 1, Sb, 5]
     present = exists(objects)
     usable = present[:, :, slots_a, None] & present[:, :, None, slots_b]
     return np.where(usable, box_distance(a, b), np.inf).min(axis=(2, 3))
@@ -229,7 +230,7 @@ def build_pool(layout, radii=(0, 8, 32), geometry_events=False):
     for c in layout.slots_of:
         pool.append(Event(f"{c}_appears", "appears", {"category": c}))
         pool.append(Event(f"{c}_disappears", "disappears", {"category": c}))
-        if c != player:
+        if c != player and player is not None:
             for r in radii:
                 pool.append(Event(f"{player}_near_{c}_{r}", "within_radius", 
                                   {"category_a": player, "category_b": c, "radius": r}))
@@ -243,7 +244,7 @@ def build_pool(layout, radii=(0, 8, 32), geometry_events=False):
             for c in layout.slots_of:
                 pool.append(Event(f"{c}_reverses_{axis}", "direction_change", 
                                   {"category": c, "axis": axis}))
-                if c != player:
+                if c != player and player is not None:
                     pool.append(Event(f"{c}_crosses_{player}_{axis}", "crosses",
                                       {"category_a": c, "category_b": player, "axis": axis}))
                     pool.append(Event(f"{c}_aligned_{player}_{axis}", "aligned",

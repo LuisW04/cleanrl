@@ -3,10 +3,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from cleanrl_utils.support.context_buffer import ContextBuffer
-from cleanrl_utils.support.dataset_collector import encode_objects
+from cleanrl_utils.support.dataset_collector import encode_objects, build_slots
 from cleanrl_utils.support.events import Layout, build_pool, make_window, \
     time_to_event, event_matrix, pack_countdown, get_targets
-from collections import namedtuple
+from collections import namedtuple, defaultdict
 import json
 import os
 import csv
@@ -58,7 +58,7 @@ class SupportBuffer: # ring buffer used by the SupportSystem
 
 
 class SupportSystem:
-    def __init__(self, make_model, slots, num_envs, device, buffer_size=100_000, 
+    def __init__(self, make_model, oc_env, num_envs, device, buffer_size=100_000, 
                  batch_size=64, seq_len=16, updates_per_iter=4, lr=1e-4, ema_tau=0.995, min_samples=20_000, 
                  skill_decay=0.9, stop_fraction=0.2, skill_low=0.1, skill_high=0.7, gate_step_factor=0.05, max_label_corr=0.9,
                  min_events=30, relevance_window=20_000, relevance_decay=0.9, relevance_floor=0.05, seed=0, gain_weight=1.0, death_weight=1.0, suprise_weight=1.0,
@@ -74,10 +74,11 @@ class SupportSystem:
         self.max_horizon, self.outcome_horizon = max_horizon, outcome_horizon #TODO is outcome horizon still relevant?
         self.min_events = min_events
         self.sensitivity = None
-        self.num_slots = len(slots)
+        self.slots, player_category = build_slots(oc_env)  # self. only for diagnosis (diagnose_slots)
+        self.num_slots = len(self.slots)
         self.outcome_min_positives = min_events * (outcome_horizon + 1)
    
-        self.layout = Layout.from_slots(slots)
+        self.layout = Layout.from_slots(self.slots, player_category)
         self.pool = build_pool(self.layout, geometry_events=geometry_events)
         self.names = [e.name for e in self.pool]
         self.L = L = len(self.pool)
@@ -218,50 +219,72 @@ class SupportSystem:
         self.write_table(f"{path_prefix}_table.txt", global_step)
         self.append_log(f"{path_prefix}_log.csv", global_step)
 
-    def write_table(self, path, step, groups=("core", "score", "quality", "relevance", "stats", "outcomes", "outcomes_raw")):
-        rows, columns = self._feature_table()
-        shown = [c for c in columns if c.group in groups and not np.isnan(c.values).all()]
-        width = {c.name: max(len(c.header), len(c.fmt.format(1.0)) + 1) for c in shown}
-        nr = lambda r, key: 0.0 if np.isnan(r.get(key, 0.0)) else r.get(key, 0.0)
-        rows = sorted(rows, key=lambda r: (not r["selected"], not r["active"], -nr(r, "gate"), -nr(r, "target"), -nr(r, "score"), -nr(r, "skill")))
-        show_via = "relevance" in groups #TODO maybe add via as relevance column
+    def diagnose_slots(self):
+        buf = self.buffer
+        steps = min(buf.total_steps, buf.capacity)
+        present = (buf.objects[:steps, :, :, :4] != 0).any(axis=-1).mean(axis=(0, 1))
+        by_category = defaultdict(list)
+        for slot, p in zip(self.slots, present):
+            by_category[slot["category"]].append(p)
+        lines = []
+        for category, p in sorted(by_category.items()):
+            lines.append(f"{category:24s} slots={len(p):4d} takes up: mean={np.mean(p):.2f} max={np.max(p):.2f}")
+        return lines
+
+    #groups control which columns are displayed in the table
+    def write_table(self, path, step, groups=("core", "score", "quality", "relevance", "stats", "similar")):
+        columns = self._feature_table() # other groups: "events", "outcomes", "outcomes_raw", 
+        by_name = {c.name: c.values for c in columns}
+        is_empty = lambda c: c.values.dtype.kind == "f" and np.isnan(c.values).all()
+        shown = [c for c in columns if (c.group in groups or c.group == "always") and not is_empty(c)]
+        nr = lambda name: np.nan_to_num(by_name[name].astype(float))
+        order = np.lexsort((-nr("skill"), -nr("score"), -np.where(self.selected, nr("target"), 0.0), 
+                            -np.where(self.selected, nr("gate"), 0.0), ~by_name["active"], ~by_name["selected"])) # last key is primary
+        cells = {c.name: [c.fmt.format(v) for v in c.values] for c in shown}
+        width = {c.name: max([len(c.header)] + [len(s) for s in cells[c.name]]) for c in shown}
+        pad = lambda c, s: s.ljust(width[c.name]) if "<" in c.fmt else s.rjust(width[c.name])
         lines = [f"global_step={step}, update_count={self.update_count} | flag: (# selected, . active)"]
-        lines += [f"{c.header}: {c.help}" for c in shown] + ["=" * 100]
-        lines.append("  " + " ".join(c.header.rjust(width[c.name]) for c in shown) + (" via " if show_via else " ") + "name (similar feature)")
-        inactive = []
-        for r in rows:
-            if not r["active"]:
-                inactive.append(r["name"]); continue
-            cells = " ".join(c.fmt.format(r[c.name]).rjust(width[c.name]) for c in shown)
-            lines.append(f"{'#' if r['selected'] else '.'} {cells} " + (f"{r['via']:>4} " if show_via else "") 
-                         + f"{r['name']} ({r['most_similar']}, {r['similar_corr']:.2f})")
-        lines.append(f"inactive features ({len(inactive)}): {inactive}")
+        lines += [f"{c.header}: {c.help}" for c in shown if c.help] + ["=" * 100]
+        lines.append(" ".join(pad(c, c.header) for c in shown))
+        lines += [" ".join(pad(c, cells[c.name][i]) for c in shown) for i in order if by_name["active"][i]]
+        inactive = [self.names[i] for i in order if not by_name["active"][i]]
+        lines.append(f"inactive features ({len(inactive)}/{self.L}): {inactive}")
+        lines += self.diagnose_slots()
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
     def append_log(self, path, step):
-        rows, columns = self._feature_table()
-        fields = ["step", "name", "active", "selected", "via"] +[c.name for c in columns]
+        columns = [c for c in self._feature_table() if c.name != "flag"]
+        def cell(c, i):
+            v, kind = c.values[i], c.values.dtype.kind
+            return float(f"{v:.5g}") if kind == "f" else int(v) if kind == "b" else v
         new_file = not os.path.exists(path)
         with open(path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            writer = csv.writer(f)
             if new_file:
-                writer.writeheader()
-            for r in rows:
-                record = {k: (float(f"{v:.5g}") if isinstance(v, (float, np.floating)) else v) for k, v in r.items()}
-                record.update(step=step, active=int(r["active"]), selected=int(r["selected"]))
-                writer.writerow(record)
+                writer.writerow(["step"] + [c.name for c in columns])
+            for i in range(self.L):
+                writer.writerow([step] + [cell(c, i) for c in columns])
 
     # private methods ==================
 
-    def _columns(self): # for logging the data
+    def _feature_table(self):
         def arr(x):
             if x is None:
                 return np.full(self.L, np.nan)
             return (x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)).astype(float)
-        g = lambda name: getattr(self, name, None)
-        by_outcome = g("relevance_by_outcome")
+        g = lambda name: getattr(self, name, None)    
+        rel_by_out, expl_by_out = g("relevance_by_outcome"), g("explained_by_outcome")
+        correlation = self.label_corr.copy()
+        np.fill_diagonal(correlation, 0.0)
+        partner = correlation.argmax(axis=1)
+        active = np.asarray(self.active, dtype=bool)
+        selected = np.asarray(getattr(self, "selected", np.zeros(self.L)), dtype=bool)
+        via = np.array([self.outcome_tags[int(rel_by_out[i].argmax())] if rel_by_out is not None and 
+                        rel_by_out[i].max() > 0 else "---" for i in range(self.L)])
+        similar = np.array([f"({self.names[partner[i]]}, {correlation[i, partner[i]]:.2f})" for i in range(self.L)])
         columns = [
+            Column("flag", "", "{}", np.where(selected, "#", "."), "always", "# selected, . active"), 
             Column("gate", "gate", "{:6.2f}", arr(g("gate")), "core", "weight of F"),
             Column("target", "target", "{:6.2f}", arr(g("target")), "core", "goal value for gate"),
             Column("score", "score", "{:6.2f}", arr(g("score")), "core", "determines target (based on ramp, weight)"),
@@ -273,31 +296,21 @@ class SupportSystem:
             Column("agent_sensitivity", "agent", "{:8.1e}", arr(g("sensitivity")), "quality", "how sensitive is Agent to F"),
             Column("relevance", "rel", "{:6.2f}", arr(g("relevance")), "relevance", "explained, normalized per outcome"),
             Column("explained", "expl", "{:6.2f}", arr(g("explained")), "relevance", "proportion of outcome uncertainty explained by F"),
+            Column("via", "via", "{:>4}", via, "relevance", "outcome with highest relevance"),
             Column("rate", "rate", "{:7.2%}", arr(g("rate")), "stats", "frequency of F"),
             Column("horizon", "hor", "{:4.0f}", arr(g("horizon")), "stats", "prediction horizon"),
-            Column("events", "events", "{:7.1f}", arr(g("events_seen")), "stats", "decayed event count"),
-        ]
+            Column("events", "events", "{:7.1f}", arr(g("events_seen")), "events", "decayed event count"),
+        ] 
         for k, tag in enumerate(self.outcome_tags):
-            columns.append(Column(f"rel_{tag}", f"r_{tag}", "{:5.2f}", arr(None if by_outcome is None else by_outcome[:, k]), "outcomes", f"relevance via {tag}")) #TODO rename by_outcome to rel_by_outcome
-            columns.append(Column(f"expl_tag", f"e_{tag}", "{:5.2f}", arr(None if self.explained_by_outcome is None else self.explained_by_outcome[:, k]), "outcomes_raw", f"explained via {tag} (raw)"))
+            columns.append(Column(f"rel_{tag}", f"r_{tag}", "{:5.2f}", arr(None if rel_by_out is None else rel_by_out[:, k]), "outcomes", f"relevance via {tag}"))
+            columns.append(Column(f"expl_{tag}", f"e_{tag}", "{:5.2f}", arr(None if expl_by_out is None else expl_by_out[:, k]), "outcomes_raw", f"explained via {tag} (raw)"))
+        columns += [Column("name", "name", "{:<30}", np.array(self.names), "always"),
+                   Column("similar", "(similar feature, corr)", "{:<40}", similar, "similar"),
+                   Column("active", "active", "{:d}", active, "meta"), 
+                   Column("selected", "selected", "{:d}", selected, "meta")]
+        assert len({c.name for c in columns}) == len(columns), "columns may not share the same name"
         return columns
-    
-    def _feature_table(self): #TODO merge this with _columns?
-        columns = self._columns()
-        selected = np.asarray(getattr(self, "selected", np.zeros(self.L)), dtype=bool)
-        correlation = self.label_corr.copy()
-        np.fill_diagonal(correlation, 0.0)
-        partner = correlation.argmax(axis=1)
-        by_outcome = getattr(self, "relevance_by_outcome", None)
-        rows = []
-        for i, name in enumerate(self.names):
-            row = {c.name: c.values[i] for c in columns}
-            row.update(name=name, active=bool(self.active[i]), selected=bool(self.selected[i]),
-                       most_similar=self.names[partner[i]], similar_corr=float(correlation[i, partner[i]]),
-                       via=self.outcome_tags[int(np.argmax(by_outcome[i]))] if by_outcome is not None and by_outcome[i].max() > 0 else "---")
-            rows.append(row)
-        return rows, columns
-    
+
     def _future_outcomes(self, rewards, terminations, truncations): # features that correlate with outcomes are more useful
         num_frames = rewards.shape[0]
         gain = np.zeros_like(rewards) # dtype=np.float32
@@ -326,7 +339,9 @@ class SupportSystem:
         return self._apply_gate(predictions)
 
     def _apply_gate(self, predictions):
-        return self.gate * predictions + (1 - self.gate) * self.default
+        scale = torch.sqrt(torch.clamp(self.default * (1 - self.default), min=0.01))
+        return (self.gate * (predictions - self.default) / scale).clamp(-5, 5)
+        #return self.gate * predictions + (1 - self.gate) * self.default
 
     def _move_gate(self, target_gate):
         gate = self.gate.cpu().numpy()
@@ -348,7 +363,8 @@ class SupportSystem:
         remaining = self.score > 0 # all valid features that have not been selected yet
         self.selected = np.zeros(self.L, dtype=bool)
         target = np.zeros(self.L)
-        max_corr = np.zeros(self.L) # highest correlation with an already selected feature
+        max_corr = np.max(self.label_corr[self.outcome_columns], axis=0)
+        max_corr[self.outcome_columns] = 0 # only relevant iff self.outcomes_as_features
         first = None # stop the loop after effectiveness drops below stop_fraction of first effectiveness
         while True:
             penalty = np.clip((max_corr - self.corr_free) / max(1.0 - self.corr_free, 1e-6), 0.0, 1.0)
@@ -394,7 +410,7 @@ class SupportSystem:
                 explained_list.append(explained)
                 per_outcome.append(weight * explained / max(explained.max(), self.relevance_floor))
             self.explained[columns] = np.max(explained_list, axis=0)
-            self.explained_by_outcome = np.zeros((self.L, len(self.outcome_tags))) #TODO all vals are the same
+            self.explained_by_outcome = np.zeros((self.L, len(self.outcome_tags)))
             self.explained_by_outcome[columns] = np.stack(explained_list, axis=1) # [L, O]
             self.relevance_by_outcome = np.zeros((self.L, len(per_outcome)))
             self.relevance_by_outcome[columns] = np.stack(per_outcome, axis=1)

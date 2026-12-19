@@ -24,7 +24,6 @@ class Layout:
                 continue # ignore hud objects without value
             else:
                 slots_of.setdefault(slot["category"], []).append(index)
-        #assert player in slots_of, f"No category {player} in the layout" #TODO not sure if games without player behave properly
         return cls(slots_of, value_slot_of, player)
 
 

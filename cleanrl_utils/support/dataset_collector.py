@@ -111,7 +111,7 @@ def _find_player_category(oc_env, slots, default=None, steps=3000, threshold=0.0
     best = int(score.argmax())
     result = slots[best]["category"] if score[best] > threshold else None
     print("Found player category: ", result)
-    return result
+    return result #TODO if there is more then one player, but only one is active (Freeway) this can be problematic when the disabled Player appears first in list -> return slot instead
 
 class DatasetCollector: 
     def __init__(self, buffer_size, num_envs, obs_space, action_space, num_objects=14, obj_feature_dim=5):

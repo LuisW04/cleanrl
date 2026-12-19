@@ -33,7 +33,7 @@ import sys
 from ocatari.core import OCAtari
 
 
-critic_only_support_model = False
+
 collect_data = False
 support_model_name =  "sq_llm" #"sq_seqlen32"
 #feature mask can be used to not overwhelm the model with useless info, only used by pretrained support model
@@ -108,14 +108,16 @@ class Args:
     #support model/system
     use_support_model: bool = False
     save_model_interval: int = 100_000
+    critic_only_support: bool = False
     
     use_support_system: bool = False
     seq_len: int = 16
-    stop_fraction: float = 0.2 # limits the number of selected features (could also use top_k instead)
-    novelty_exponent: float = 0.5  
+    selection_cutoff: float = 0.2 # limits the number of selected features (could also use top_k instead)
+    novelty_exponent: float = 1.0  
     geometry_events: bool = False # if True, SupportSystem has additional events
     relevance_floor: float = 0.05
     suprise_weight: float = 1.0
+    target_rate: float = 0.3
 
 def make_env(env_id, idx, capture_video, run_name):
     def thunk():
@@ -152,9 +154,9 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
 
 
 class Agent(nn.Module):
-    def __init__(self, envs, use_support_model = False, num_features = 0):
+    def __init__(self, envs, use_support_model = False, num_features = 0, critic_only_support=False):
         super().__init__()
-        self.use_support_model = use_support_model
+        self.use_support_model, self.critic_only_support = use_support_model, critic_only_support
         self.network = nn.Sequential(
             layer_init(nn.Conv2d(4, 32, 8, stride=4)),
             nn.ReLU(),
@@ -181,13 +183,13 @@ class Agent(nn.Module):
 
     def get_action_and_value(self, x, prediction=None, action=None):
         hidden = self.network(x / 255.0)
-        if self.use_support_model and not critic_only_support_model:
-            hidden = self.prediction_network(torch.cat([hidden, prediction], dim=1))
-        logits = self.actor(hidden)
+        support_hidden = self.prediction_network(torch.cat([hidden, prediction], dim=1)) if self.use_support_model else hidden
+        actor_hidden = hidden if self.critic_only_support else support_hidden
+        logits = self.actor(actor_hidden)
         probs = Categorical(logits=logits)
         if action is None:
             action = probs.sample()
-        return action, probs.log_prob(action), probs.entropy(), self.critic(hidden)
+        return action, probs.log_prob(action), probs.entropy(), self.critic(support_hidden)
 
 
 if __name__ == "__main__":
@@ -198,7 +200,7 @@ if __name__ == "__main__":
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.use_support_model and args.use_support_system:
         raise ValueError("cannot use external support model and support system simultaneously.")
-    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0 or args.seq_len != 16 or args.stop_fraction != 0.2):
+    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0 or args.seq_len != 16 or args.selection_cutoff != 0.2 or args.target_rate != 0.3):
         raise ValueError("Support System args provided but Support System was not enabled.")
     if args.track:
         import wandb
@@ -240,14 +242,12 @@ if __name__ == "__main__":
         context_buffer = ContextBuffer(model=support_model, num_envs=args.num_envs, T=config["seq_len"], device=device, feature_mask=feature_mask) 
         n_features = len(feature_mask)
     elif args.use_support_system:
-        envs.reset(seed=args.seed) #TODO dont pass lambda as arg
-        system = SupportSystem(lambda n_labels, T: PredictionTransformer(n_labels=n_labels, n_actions=envs.single_action_space.n, max_len=T), 
-                               envs.envs[0].unwrapped, args.num_envs, device, stop_fraction=args.stop_fraction, seq_len=args.seq_len, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight)
+        system = SupportSystem(envs, device, seed=args.seed, selection_cutoff=args.selection_cutoff, seq_len=args.seq_len, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight, target_rate=args.target_rate)
         n_features = system.n_features
     else:
         n_features = 0
     
-    agent = Agent(envs, args.use_support_model or args.use_support_system, n_features).to(device)
+    agent = Agent(envs, args.use_support_model or args.use_support_system, n_features, args.critic_only_support).to(device)
     if args.use_support_system:
         system.set_encoder(agent.network)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
@@ -258,7 +258,6 @@ if __name__ == "__main__":
         f.write("command: "+ " ".join(sys.argv) + "\n\n")
         for k, v in dataclasses.asdict(args).items():
             f.write(f"{k}: {v}\n")
-        f.write(f"critic only support model: {critic_only_support_model}\n")
         f.write(f"collect data: {collect_data}\n")
         f.write(f"support model name: {support_model_name}\n")
         f.write(f"feature mask: {feature_mask}")
@@ -352,11 +351,13 @@ if __name__ == "__main__":
             next_obs, next_done = torch.Tensor(next_obs).to(device), torch.Tensor(next_done).to(device)
 
             if "final_info" in infos:
-                for info in infos["final_info"]:
+                for env_id, info in enumerate(infos["final_info"]): #for info in infos["final_info"]:
                     if info and "episode" in info:
                         print(f"global_step={global_step}, episodic_return={info['episode']['r']}")
                         writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
                         writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
+                        if args.use_support_system:
+                            system.episode_ends(env_id, float(np.asarray(info["episode"]["r"]).squeeze()))
 
             # bootstrap value if not done
             with torch.no_grad():

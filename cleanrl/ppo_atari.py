@@ -108,16 +108,18 @@ class Args:
     #support model/system
     use_support_model: bool = False
     save_model_interval: int = 100_000
-    critic_only_support: bool = False
+    critic_only_support: bool = False # EXPERIMENTAL
     
     use_support_system: bool = False
     seq_len: int = 16
     selection_cutoff: float = 0.2 # limits the number of selected features (could also use top_k instead)
     novelty_exponent: float = 1.0  
-    geometry_events: bool = False # if True, SupportSystem has additional events
+    geometry_events: bool = False # if True, SupportSystem has additional events EXPERIMENTAL
+    use_balanced_horizons: bool = False # EXPERIMENTAL
     relevance_floor: float = 0.05
     suprise_weight: float = 1.0
     target_rate: float = 0.3
+    all_off_prob: float = 0.05
 
 def make_env(env_id, idx, capture_video, run_name):
     def thunk():
@@ -200,7 +202,8 @@ if __name__ == "__main__":
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.use_support_model and args.use_support_system:
         raise ValueError("cannot use external support model and support system simultaneously.")
-    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0 or args.seq_len != 16 or args.selection_cutoff != 0.2 or args.target_rate != 0.3):
+    if not args.use_support_system and (args.geometry_events or args.suprise_weight != 1.0 or args.seq_len != 16 or 
+                                        args.selection_cutoff != 0.2 or args.target_rate != 0.3 or args.all_off_prob != 0.05 or args.use_balanced_horizons):
         raise ValueError("Support System args provided but Support System was not enabled.")
     if args.track:
         import wandb
@@ -242,7 +245,8 @@ if __name__ == "__main__":
         context_buffer = ContextBuffer(model=support_model, num_envs=args.num_envs, T=config["seq_len"], device=device, feature_mask=feature_mask) 
         n_features = len(feature_mask)
     elif args.use_support_system:
-        system = SupportSystem(envs, device, seed=args.seed, selection_cutoff=args.selection_cutoff, seq_len=args.seq_len, novelty_exp=args.novelty_exponent, geometry_events=args.geometry_events, suprise_weight=args.suprise_weight, target_rate=args.target_rate)
+        system = SupportSystem(envs, device, total_updates=args.num_iterations, seed=args.seed, selection_cutoff=args.selection_cutoff, seq_len=args.seq_len, novelty_exp=args.novelty_exponent, 
+                               geometry_events=args.geometry_events, suprise_weight=args.suprise_weight, target_rate=args.target_rate, all_off_prob=args.all_off_prob, use_balanced_horizons=args.use_balanced_horizons)
         n_features = system.n_features
     else:
         n_features = 0

@@ -60,8 +60,8 @@ class SupportBuffer: # ring buffer used by the SupportSystem
 
 class SupportSystem:
     # 1. initialization =======================================================================================================================
-    def __init__(self, envs, device, seed=0,# general
-               geometry_events=False, target_rate=0.3, start_horizon=32, max_horizon=128, # label pool
+    def __init__(self, envs, device, total_updates, seed=0,# general
+               geometry_events=False, target_rate=0.3, start_horizon=32, max_horizon=128, use_balanced_horizons=False, # label pool
                buffer_size=100_000, batch_size=64, seq_len=16, updates_per_iter=4, lr=1e-4, ema_decay=0.995, min_samples=20_000, # support model
                skill_low=0.1, skill_high=0.7, skill_decay=0.9, gate_step_factor=0.05, # skill, gating, selection
                selection_cutoff=0.5, max_label_corr=0.9, novelty_exp=1.0, relevance_exp=1.0, # ||
@@ -79,6 +79,7 @@ class SupportSystem:
         self.names = [event.name for event in self.pool] #TODO names as 2nd return of build_pool
         self.L = L = len(self.pool)
         self.outcomes_as_features = outcomes_as_features # normally false
+        self.total_updates = total_updates # needed to increase feature selection hysteresis margins over time (similar to simmulated annealing)
         # 2. Support model
         self.model = PredictionTransformer(n_labels=L, n_actions=envs.single_action_space.n, max_len=seq_len).to(device) # given frame window predicts features
         self.ema = copy.deepcopy(self.model).eval() # exponential moving average of model for stability
@@ -101,6 +102,11 @@ class SupportSystem:
         self.horizon_interval = 5 # change horizons every n updates
         self.horizon_tolerance = 0.2 # min relative deviation required for horizon change
         self.horizon_max_step = 0.3 # max horizon change at once (in log space)
+    #TODO EXPERIMENTAL balanced horizons       
+        self.use_balanced_horizons = use_balanced_horizons # chooses horizons to optimize skill/novelty tradeoff
+        self.balanced_horizon_step = 0.1 # log space step per change of balance rule
+        self.balanced_horizon_deadband = 0.1 # don't change horizon if |ramp - novelty| < deadband
+        self.balanced_horizon_warmup = 500 # start without balanced horizons so they have enough data
         self.min_events = min_events # events needed before feature counts as observed
         self.rate = np.zeros(L) # frequency of positive samples
         self.positives = np.zeros(L) # decayed number of positive samples
@@ -142,6 +148,8 @@ class SupportSystem:
         self.active = np.zeros(L, dtype=bool) # features with sufficient events (hysteresis)
         self.gate = torch.zeros(L, device=device) # gate per feature (0 = closed, 1 = open)
         self.selection_cutoff = selection_cutoff # select all features that have a score of at least selection_cutoff * max_score (selection_cutoff=1 => only 1 feature selected, acts like top_k)
+        self.hysteresis_final = 0.25 # final hysteresis margin: enter at cutoff*(1+margin), stay at cutoff*(1-margin)
+        self.min_target = 0.01 # a selected feature must have at least this target
         self.gate_step_factor = gate_step_factor # gate change speed
         self.default = torch.zeros(L, device=device) # value for closed gate (base rate)
         self.ramp, self.novelty, self.weight = np.zeros(L), np.zeros(L), np.zeros(L) # factors of score (kept for logging)
@@ -171,7 +179,7 @@ class SupportSystem:
         self.new_eps_since_eval = 0 # num of finished episodes since last evaluation
         self.benefit, self.benefit_z = np.zeros(L), np.zeros(L) # return gain (on - off) per feature and its z-value (Welch's t-test)
         self.total_benefit, self.total_z = 0.0, 0.0 # return gain (on - off) for all features and its z-value
-        self.total_z_smooth = 0.0 # smoothed version of total z to prevent sudden system collapses
+        self.system_trust_floor = 0.5 # min value for system trust
         self.feature_trust, self.system_trust = np.ones(L), 1.0 # discount factors for negative benefits (per feature / all features)
         for env_id in range(self.num_envs): self._draw_feature_mask(env_id)
         # 8. Diagnostics
@@ -352,20 +360,40 @@ class SupportSystem:
         low = max(0, buf.total_steps - buf.capacity, buf.labeled_until - self.relevance_window)
         if buf.labeled_until - low < 2:
             return
-        proposed = self._choose_horizons(buf.countdown[buf.index(low, buf.labeled_until)].reshape(-1, self.L))
-        log_now, log_proposed = np.log(self.horizon), np.log(np.maximum(proposed, 1))
-        diff = log_proposed - log_now
-        step = np.clip(diff, -self.horizon_max_step, self.horizon_max_step)
-        moved = np.exp(log_now + step)
-        new = np.where(step > 0, np.ceil(moved), np.floor(moved))
-        new = np.clip(new, 1, self.max_horizon).astype(np.int64)
-        change = (self.events_seen >= self.min_events) & (np.abs(diff) > self.horizon_tolerance)
+        countdown = buf.countdown[buf.index(low, buf.labeled_until)].reshape(-1, self.L)
+        balanced = self.use_balanced_horizons and self.update_count >= self.balanced_horizon_warmup
+        new, change = self._horizon_rate_rule(countdown, labels=np.flatnonzero(self.is_outcome) if balanced else None) 
+        if balanced:
+            balanced_new, balanced_change = self._horizon_balance_rule()
+            new = np.where(self.is_outcome, new, balanced_new) # outcomes do not use the balanced rule
+            change = np.where(self.is_outcome, change, balanced_change)
         self.horizon = np.where(change, new, self.horizon)
 
+    def _horizon_rate_rule(self, countdown, labels=None): # horizon <- max_horizon s.t. event_rate <= target_rate
+        proposed = self._choose_horizons(countdown, labels)
+        log_now = np.log(self.horizon)
+        diff = np.log(np.maximum(proposed, 1)) - log_now
+        step = np.clip(diff, -self.horizon_max_step, self.horizon_max_step)
+        moved = np.exp(log_now + step)
+        new = np.clip(np.where(step > 0, np.ceil(moved), np.floor(moved)), 1, self.max_horizon).astype(np.int64)
+        reaches_max = (proposed >= self.max_horizon) & (self.horizon < self.max_horizon)
+        change = (self.events_seen >= self.min_events) & ((np.abs(diff) > self.horizon_tolerance) | reaches_max)
+        return new, change       
+
+    def _horizon_balance_rule(self): # move horizon s.t. reliability (ramp) and novelty are balanced
+        gap = self.ramp - self.novelty
+        direction = np.sign(gap) * ( np.abs(gap) > self.balanced_horizon_deadband) # +1, -1 or 0
+        moved = np.rint(self.horizon * np.exp(self.balanced_horizon_step * direction))
+        new = np.where(direction > 0, np.maximum(moved, self.horizon + 1), np.minimum(moved, self.horizon - 1))
+        new = np.clip(new, self.min_horizon, self.max_horizon).astype(np.int64)
+        change = (direction != 0) & (self.events_seen >= self.min_events)
+        return new, change
+
     # computes per label max horizon with event_rate <= target_rate. countdown: unit8 [N, L] (NEVER = 255)
-    def _choose_horizons(self, countdown, power_of_two=False):
-        horizon = np.empty(self.L, dtype=int)
-        for label in range(self.L):
+    def _choose_horizons(self, countdown, labels=None, power_of_two=False):
+        labels = np.arange(self.L) if labels is None else labels
+        horizon = self.horizon.copy()
+        for label in labels:
             counts = np.bincount(countdown[:, label], minlength=NEVER+1)[:self.max_horizon + 1]
             rate_at = counts.cumsum() / len(countdown)
             horizon[label] = max((rate_at <= self.target_rate).sum() - 1, 1)
@@ -535,8 +563,7 @@ class SupportSystem:
         trust_from_z = lambda z: np.clip(1.0 + (z + self.trust_tolerance_z) / self.trust_scale_z, 0.0, 1.0)
         recover = lambda trust: trust + self.trust_recovery_rate * (1.0 - trust)
         self.feature_trust = np.where(enough, trust_from_z(self.benefit_z), recover(self.feature_trust))
-        self.total_z_smooth = 0.8 * self.total_z_smooth + 0.2 * self.total_z
-        self.system_trust = max(0.5, float(trust_from_z(self.total_z_smooth)) if enough_total[0] else recover(self.system_trust))
+        self.system_trust = max(self.system_trust_floor, float(trust_from_z(self.total_z)) if enough_total[0] else recover(self.system_trust))
 
     # 3.7 gates, selection
     def _gate_target(self):
@@ -549,28 +576,34 @@ class SupportSystem:
         self.score = self.ramp * self.weight * boost * self.active
         return self._select_features()
 
-    def _select_features(self): # sets self.selected, returns target for each feature
+    def _select_features(self): # sets self.selected and self.target, returns target for each feature
         self._update_label_corr()
-        MIN_GATE = 0.01
+        previously_selected = self.selected.copy() # for hysteresis
+        margin = self.hysteresis_final * min(self.update_count / max(self.total_updates, 1), 1.0)
+        margin = min(margin, 1.0 / max(self.selection_cutoff, 1e-6) - 1.0)
         remaining = self.score > 0 # all valid features that have not been selected yet
         self.selected = np.zeros(self.L, dtype=bool)
         target = np.zeros(self.L)
-        max_corr = np.max(self.label_corr[self.outcome_columns], axis=0)
-        max_corr[self.outcome_columns] = 0 # only relevant iff self.outcomes_as_features
+        max_corr = np.zeros(self.L) if self.outcomes_as_features else np.max(self.label_corr[self.outcome_columns], axis=0)
         first = None # stop the loop after effectiveness drops below selection_cutoff of first effectiveness
-        while True:
+        while remaining.any():
             penalty = np.clip((max_corr - self.corr_free) / max(1.0 - self.corr_free, 1e-6), 0.0, 1.0)
-            effective = self.score * (1 - penalty) * remaining
+            effective = self.score * self.feature_trust * (1.0 - penalty) * remaining
             i = int(effective.argmax())
             if first is None:
                 first = effective[i]
-            if effective[i] < max(MIN_GATE, self.selection_cutoff * first):
-                break
-            self.selected[i], remaining[i] = True, False
+            curoff = self.selection_cutoff * first
+            enter, stay = curoff * (1.0 + margin), curoff * (1.0 - margin)
+            if effective[i] < max(self.min_target, stay):
+                break # no remaining feature passes the minimum threshold
+            remaining[i] = False
+            if effective[i] < max(self.min_target, stay if previously_selected[i] else enter):
+                continue # feature doesn't qualify but others still can
+            self.selected[i] = True
             target[i] = effective[i]
             max_corr = np.maximum(max_corr, self.label_corr[i])
-        self.target = np.clip(target, 0, 1)
-        return target * self.feature_trust * self.system_trust
+        self.target = np.clip(target, 0.0, 1.0)
+        return target * self.system_trust
 
     def _move_gate(self, target_gate):
         gate = self.gate.cpu().numpy()

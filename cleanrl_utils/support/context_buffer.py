@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 
-class ContextBuffer: #TODO make feature mask optional maybe
+class ContextBuffer:
     def __init__(self, model, num_envs, T, device, feature_mask=None):
         self.model, self.T, self.feature_mask = model, T, feature_mask
         self.emb = torch.zeros(num_envs, T, model.d_model, device=device)

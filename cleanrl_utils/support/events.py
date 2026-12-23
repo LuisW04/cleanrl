@@ -31,7 +31,7 @@ class Layout:
 class Window:
     objects: np.ndarray # [F, E, S, 5]
     next_objects: np.ndarray # frame t+1 (or t if episode end)
-    prev_objects: np.ndarray # frame t-1 (or t if episode start)
+    prev_objects: np.ndarray # frame t-1 (or t if episode start) #TODO needed?
     terminates: np.ndarray # [F, E] bool (episode resets between t, t+1)
     truncates: np.ndarray # [F, E] bool
     next_reward: np.ndarray # [F, E] reward of transition t -> t+1
@@ -117,7 +117,6 @@ def disappears(w, layout, category):
     slots = layout.slots_of[category]
     return count(w.next_objects, slots) < count(w.objects, slots)
 
-
 @primitive
 def count_at_least(w, layout, category, n):
     slots = layout.slots_of[category]
@@ -162,11 +161,11 @@ def reward(w, _layout):
     return w.next_reward > 0
 
 @primitive
-def episode_end(w, _layout): #TODO reason
+def episode_end(w, _layout):
     return w.terminates | w.truncates
 
 @primitive
-def suprise(w, layout, direction, min_level):
+def suprise(w, _layout, direction, min_level):
     return w.suprise >= min_level if direction == "up" else w.suprise <= -min_level
 
 @primitive
@@ -175,7 +174,7 @@ def direction_change(w, layout, category, axis, min_speed=1.0):
     before, now, after = (centroid(a, slots, axis) for a in (w.prev_objects, w.objects, w. next_objects))
     steady = (count(w.prev_objects, slots) == count(w.objects, slots)) & (count(w.objects, slots) == count(w.next_objects, slots))
     velocity_before, velocity_after =  now - before, after - now
-    with np.errstate(invalid="ignore"): #TODO
+    with np.errstate(invalid="ignore"):
         turns = ((velocity_before * velocity_after < 0)
                  & (np.abs(velocity_before) >= min_speed) & (np.abs(velocity_after) >= min_speed))
     return turns & steady

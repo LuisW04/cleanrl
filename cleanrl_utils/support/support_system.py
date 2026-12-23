@@ -55,7 +55,9 @@ class SupportBuffer: # ring buffer used by the SupportSystem
             return None
         idx = (s[:, None] + np.arange(T)) % self.capacity #[B, T]
         e = e[:, None] #[B, 1]
-        return self.obs[idx, e], self.prev_actions[idx, e], self.countdown[idx, e]
+        act = self.prev_actions[idx, e]
+        act = np.where(self.terminations[idx, e] | self.truncations[idx, e], 0, act)
+        return self.obs[idx, e], act, self.countdown[idx, e]
 
 
 class SupportSystem:
@@ -135,9 +137,9 @@ class SupportSystem:
         self.explained = np.zeros(L) # fraction of outcome uncertainty each feature explains (max over outcome)
         self.relevance_by_outcome = None # [L, outcomes] relevance per outcome
         self.explained_by_outcome = None # [L, outcomes] explained fraction per outcome
-        self.outcome_min_positives = 100 #TODO value? # relevance only considers outcomes with sufficient positive examples
-        self.suprise_tolerance = 2.0 # ignore smaller fluctuations
-        self.suprise_decay = 0.99 # decay of running TD-error std
+        self.outcome_min_positives = 100 # relevance only considers outcomes with sufficient positive examples
+        self.surprise_tolerance = 2.0 # ignore smaller fluctuations
+        self.surprise_decay = 0.99 # decay of running TD-error std
         self.td_std = None # running std of TD-error (scale of suprise)
         self.relevance_window = relevance_window # recent samples used for relevance
         self.relevance_decay = relevance_decay # decay of relevance average
@@ -173,7 +175,7 @@ class SupportSystem:
         self.benefit_boost_range = 1.0 # z tange above threshold where boost is max
         self.feature_on = torch.ones(self.num_envs, L, dtype=torch.bool, device=device) # current mask per env
         self.all_off = np.zeros(self.num_envs, dtype=bool) # current episode of env has all features disabled
-        self.gate_sum_in_eps = torch.zeros(self.num_envs, L, device=device) # gate sum over episode's updates (for mean gate) #TODO necesarry?
+        self.gate_sum_in_eps = torch.zeros(self.num_envs, L, device=device) # gate sum over episode's updates (for mean gate) 
         self.updates_in_eps = np.zeros(self.num_envs) # num of updates in episode
         self.finished_eps = deque(maxlen=self.eval_window_eps) # (return, mask, active features, all_off) of finished episodes
         self.new_eps_since_eval = 0 # num of finished episodes since last evaluation
@@ -186,6 +188,9 @@ class SupportSystem:
         self.sensitivity = None # agent sensitivity per feature (see measure_feature_sensitivity)
         self.selected_before = np.zeros(L, dtype=bool) # feature selection of previous update 
         self.n_selection_changes = 0 # total num of features that entered/left the selection
+        self.return_all_off = float('nan') # for logging the return when the support model is turned off due to dropout
+        self.return_with_features = float('nan') # for logging the return when the support model is turned on
+        self.relative_total_benefit = float('nan') # for logging how much better the agent performs when the support model is enabled over when it is disabled
 
     @property
     def n_features(self):
@@ -239,11 +244,11 @@ class SupportSystem:
         rows = buf.index(buf.total_steps - 1 - T, buf.total_steps - 1)
         reward_rows = buf.index(buf.total_steps - T, buf.total_steps) # reward of transition s -> s+1 is at idx s+1
         assert np.allclose(buf.rewards[reward_rows], rewards.detach().cpu().numpy()), "store_suprise: row missmatch" # arg rewards only used for this check
-        d, decay = deltas.detach().cpu().numpy(), self.suprise_decay
+        d, decay = deltas.detach().cpu().numpy(), self.surprise_decay
         std, size = float(d.std()), np.abs(d)
         self.td_std = std if self.td_std is None else decay * self.td_std + (1 - decay) * std
-        level = (size > self.suprise_tolerance * self.td_std).astype(np.int8)
-        level += (size > 1.5 * self.suprise_tolerance * self.td_std).astype(np.int8)
+        level = (size > self.surprise_tolerance * self.td_std).astype(np.int8)
+        level += (size > 1.5 * self.surprise_tolerance * self.td_std).astype(np.int8)
         self.buffer.suprise[rows % self.buffer.capacity] = np.sign(d).astype(np.int8) * level
 
     def episode_ends(self, env_id, episode_return): # for dropout we record which features contributed to the return
@@ -445,7 +450,8 @@ class SupportSystem:
             return
         obs, _, countdown = batch
         targets = get_targets(countdown, self.horizon)
-        h = self._encode(np.asarray(obs[:, 0].cpu() if torch.is_tensor(obs) else obs[:, 0]))
+        with torch.no_grad():
+            h = self._encode(np.asarray(obs[:, 0].cpu() if torch.is_tensor(obs) else obs[:, 0]))
         y = torch.as_tensor(targets[:, 0], dtype=torch.float32, device=self.device)
         a = torch.as_tensor(self.active, dtype=torch.float32, device=self.device)
         bce = torch.nn.functional.binary_cross_entropy_with_logits(self.probe(h), y, reduction="none")
@@ -475,7 +481,7 @@ class SupportSystem:
         countdown = buf.countdown[buf.index(low, buf.labeled_until)].reshape(-1, self.L)
         columns = np.flatnonzero(self.active & ~self.is_outcome & (self.horizon >= self.min_horizon))
         relevance, self.explained = np.zeros(self.L), np.zeros(self.L)
-        if len(columns > 0):
+        if len(columns) > 0:
             horizon = self.horizon[columns][None, :]
             labels = (countdown[:, columns] <= horizon).astype(np.float32)
             p_label, i_label, e = labels.mean(axis=0), 1 - labels.mean(axis=0), 1e-12
@@ -547,6 +553,7 @@ class SupportSystem:
             return
         self.new_eps_since_eval = 0
         returns = np.array([e[0] for e in self.finished_eps], dtype=np.float64)
+        raw_returns = returns.copy()
         feature_on = np.stack([e[1] for e in self.finished_eps])
         active = np.stack([e[2] for e in self.finished_eps])
         all_off = np.array([e[3] for e in self.finished_eps])[:, None]
@@ -559,6 +566,11 @@ class SupportSystem:
             returns, feature_on & active & ~all_off, ~feature_on & active & ~all_off, self.min_group_size)
         total, total_z, enough_total = self._diff_of_means(returns, ~all_off, all_off, self.min_group_size)
         self.total_benefit, self.total_z = float(total[0]), float(total_z[0])
+        no_support = all_off[:, 0]
+        if no_support.sum() >= self.min_group_size and (~no_support).sum() >= self.min_group_size:
+            self.return_all_off = float(raw_returns[no_support].mean())
+            self.return_with_features = float(raw_returns[~no_support].mean())
+            self.relative_total_benefit = (self.return_with_features - self.return_all_off) / max(abs(self.return_all_off), 1e-6)
         
         trust_from_z = lambda z: np.clip(1.0 + (z + self.trust_tolerance_z) / self.trust_scale_z, 0.0, 1.0)
         recover = lambda trust: trust + self.trust_recovery_rate * (1.0 - trust)
@@ -638,10 +650,15 @@ class SupportSystem:
             stats["loss"] = loss
         if self.dropout_enabled:
             stats["dropout/total_benefit_z"] = self.total_z
-            #TODO log relative benefit (env comparable)
             stats["dropout/system_trust"] = self.system_trust
             stats["dropout/features_evaluated"] = int((self.benefit_z != 0).sum())
-            #stats["dropout/eps_in_window"] = len(self.finished_eps)
+            if np.isfinite(self.return_all_off):
+                stats["dropout/return_all_off"] = self.return_all_off
+            if np.isfinite(self.return_with_features):
+                stats["dropout/return_with_features"] = self.return_with_features
+            if np.isfinite(self.relative_total_benefit):
+                stats["dropout/relative_total_benefit"] = self.relative_total_benefit
+
         return stats
 
     @torch.no_grad() # measures how sensitive the agent is to each feature, called before save
@@ -755,5 +772,4 @@ class SupportSystem:
         #maybe add model config data here as json
         self.write_table(f"{path_prefix}_table.txt", global_step)
         self.append_log(f"{path_prefix}_log.csv", global_step)
-
 
